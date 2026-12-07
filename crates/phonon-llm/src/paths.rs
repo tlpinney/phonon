@@ -13,6 +13,13 @@ use std::path::{Path, PathBuf};
 /// sidecar/model_pins.json (a test checks the two agree).
 pub const POLISH_MODEL_ID: &str = "Infatoshi/phonon-refiner-1.7b";
 pub const POLISH_MODEL_REVISION: &str = "2a2f6ef99da599e7db244905faf7da77ce3755d1";
+/// The other correction model a user can pick (settings.json `correction_model`
+/// "gemma"): Gemma 4 E2B instruction tuned, 4-bit MLX, Apache-2.0, prompted with
+/// `prompts/polish_v2.txt`. It has no `phonon_refiner.json`, so it runs on MLX
+/// without the native engine, writing modes or streaming refine.
+/// sidecar/model_pins.json pins the same revision (a test checks the two agree).
+pub const GEMMA_MODEL_ID: &str = "mlx-community/gemma-4-e2b-it-4bit";
+pub const GEMMA_MODEL_REVISION: &str = "238767527555cb75a05732a84dff5d6ba0dd6809";
 /// Pinned runtime, for the same reason: the inline dependency of
 /// sidecar/polish_server.py, installed from its hashed lock
 /// (`phonon_asr::sidecar_run_args`); this copy is for display, and a test keeps

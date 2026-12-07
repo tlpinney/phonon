@@ -34,9 +34,14 @@ releases provide a Developer ID-signed and notarized DMG.
 - A refiner trained on the owner's own dictations, under
   `~/Library/Application Support/Phonon/models/refiner/`, replaces the
   download on that Mac only. It is never published.
-- Gemma 4 E2B is no longer downloaded. A developer can still compare against
-  it with `PHONON_POLISH_MODEL=mlx-community/gemma-4-e2b-it-4bit` and
-  `PHONON_POLISH_REVISION=238767527555cb75a05732a84dff5d6ba0dd6809`.
+- Gemma 4 E2B, `mlx-community/gemma-4-e2b-it-4bit`, is downloaded only when
+  the user picks it in Settings › Advanced › Correction model (settings.json
+  `"correction_model": "gemma"`, macOS). It is pinned by revision
+  (`GEMMA_MODEL_REVISION` in `crates/phonon-llm/src/paths.rs`, hashes in
+  `sidecar/model_pins.json`), Apache-2.0, approximately 3.55 GB, and runs on
+  MLX without the native engine, writing modes or streaming refine.
+  `PHONON_POLISH_MODEL` and `PHONON_POLISH_REVISION` still override either
+  choice for developer comparisons.
 - Production Phonon does not redistribute FluidVoice or its private MLX helper,
   and does not depend on either. The fluid-1 baseline remains reachable behind
   `PHONON_POLISH_BACKEND=fluid` and `phonon bench --baseline` for local

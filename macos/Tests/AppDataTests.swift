@@ -63,6 +63,7 @@ final class AppDataTests: XCTestCase {
         XCTAssertTrue(s.streaming)
         XCTAssertFalse(s.textboxContext)
         XCTAssertEqual(s.writingStyle, .app)
+        XCTAssertEqual(s.correctionModel, .refiner)
 
         // Hardware, runtime, and first-run consent state stay clean on a fresh install.
         XCTAssertTrue(s.microphonePriority.isEmpty)
@@ -89,6 +90,21 @@ final class AppDataTests: XCTestCase {
         XCTAssertFalse(saved.localHistory)
         XCTAssertFalse(saved.screenContext)
         XCTAssertEqual(saved.schemaVersion, NativeSettings.currentSchemaVersion)
+    }
+
+    func testCorrectionModelReadsGemmaAndFallsBackToTheRefiner() throws {
+        let decoder = JSONDecoder()
+        let gemma = try decoder.decode(
+            NativeSettings.self, from: Data(#"{"schema_version":2,"correction_model":"gemma"}"#.utf8))
+        XCTAssertEqual(gemma.correctionModel, .gemma)
+        for raw in [#"{"schema_version":2}"#, #"{"schema_version":2,"correction_model":"Gemma"}"#,
+                    #"{"schema_version":2,"correction_model":3}"#] {
+            let settings = try decoder.decode(NativeSettings.self, from: Data(raw.utf8))
+            XCTAssertEqual(settings.correctionModel, .refiner, raw)
+        }
+        let written = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(gemma)) as? [String: Any])
+        XCTAssertEqual(written["correction_model"] as? String, "gemma")
     }
 
     func testExistingInstallKeepsItsChoicesAndIsNotReprompted() throws {

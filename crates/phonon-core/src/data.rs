@@ -650,6 +650,11 @@ pub struct SettingsFile {
     /// `PHONON_STREAM_REFINE=0` or `=1` overrides both for one engine run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_refine: Option<bool>,
+    /// The correction model (Settings > Advanced > Correction model): "refiner" or
+    /// "gemma" (`phonon_llm::CorrectionModel`). Absent or unknown: the refiner. Read when
+    /// the engine starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_model: Option<String>,
     /// Live text: show the corrected text so far above the bar while the key is held
     /// (each background refine replaces it). On by default since 1.0; needs streaming refine.
     /// The engine reads it at every `stream_start`, so a change applies to the next dictation.
@@ -691,6 +696,7 @@ impl Default for SettingsFile {
             profile_prefix: default_profile_prefix(),
             edit_learning: true,
             stream_refine: None,
+            correction_model: None,
             live_text: default_live_text(),
             live_text_style: default_live_text_style(),
             number_pass: false,
@@ -839,6 +845,9 @@ pub fn polish_config() -> Result<PolishConfig> {
     let config = PolishConfig {
         profile_dir: settings.profile_prefix.then(|| profile_dir.clone()),
         model_dir: local_refiner(&refiner),
+        correction_model: phonon_llm::CorrectionModel::from_setting(
+            settings.correction_model.as_deref(),
+        ),
         ..PolishConfig::default()
     };
     Ok(config.with_env_overrides(Some(&profile_dir)))
@@ -2109,6 +2118,7 @@ mod tests {
         assert!(!settings.profile_prefix);
         assert!(settings.edit_learning);
         assert_eq!(settings.stream_refine, None);
+        assert_eq!(settings.correction_model, None);
         assert!(!settings.live_text);
         assert_eq!(settings.live_text_style, "fade");
         assert!(!settings.number_pass);
@@ -2186,6 +2196,12 @@ mod tests {
         assert_eq!(settings.stream_refine, None); // absent: the engine decides by memory
         let json = serde_json::to_string(&settings).unwrap();
         assert!(!json.contains("stream_refine")); // and a rewrite does not pin it
+        assert_eq!(settings.correction_model, None); // absent: the refiner
+        assert!(!json.contains("correction_model"));
+        let gemma: SettingsFile =
+            serde_json::from_str(r#"{"schema_version":2,"correction_model":"gemma"}"#).unwrap();
+        assert_eq!(gemma.correction_model.as_deref(), Some("gemma"));
+        assert!(gemma.extra.is_empty(), "a typed field, not an unknown key");
         let off: SettingsFile =
             serde_json::from_str(r#"{"schema_version":2,"stream_refine":false}"#).unwrap();
         assert_eq!(off.stream_refine, Some(false));
