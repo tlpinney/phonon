@@ -18,7 +18,7 @@ mod search;
 mod transcript_cmd;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) fn resolve_runtime_tool(name: &str) -> Option<PathBuf> {
@@ -786,12 +786,92 @@ fn bar_bin() -> PathBuf {
     bar_root().join("dist/Phonon.app/Contents/MacOS/PhononBar")
 }
 
+/// What `phonon bar --rebuild` does about the native engine (`pe`, `pa`) before packaging.
+#[derive(Debug, PartialEq, Eq)]
+enum EngineBuild {
+    /// Run scripts/build-engine.sh, so the app bundles an engine built from this checkout.
+    Build,
+    /// `PHONON_BUILD_ENGINE=0`: package whatever target/engine holds, as before.
+    OptedOut,
+    /// These tools are not on PATH: package without building, as before.
+    MissingTools(Vec<&'static str>),
+}
+
+/// The tools scripts/build-engine.sh needs.
+const ENGINE_TOOLS: [&str; 3] = ["git", "cmake", "ninja"];
+
+fn engine_build_plan(setting: Option<&str>, has_tool: impl Fn(&str) -> bool) -> EngineBuild {
+    if matches!(setting.map(str::trim), Some("0" | "false" | "off")) {
+        return EngineBuild::OptedOut;
+    }
+    let missing: Vec<&'static str> = ENGINE_TOOLS
+        .into_iter()
+        .filter(|tool| !has_tool(tool))
+        .collect();
+    if missing.is_empty() {
+        EngineBuild::Build
+    } else {
+        EngineBuild::MissingTools(missing)
+    }
+}
+
+/// Whether `tool` is an executable file in a PATH directory.
+fn on_path(tool: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            std::fs::metadata(dir.join(tool))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    })
+}
+
+/// Build the native refiner engine and the Metal Parakeet helper from this checkout when the
+/// tools are there. Each run rebuilds `pe` and `pa` (seconds; llama.cpp is built once), so the
+/// app never bundles an engine older than its source.
+fn build_engine(root: &Path) -> Result<()> {
+    match engine_build_plan(
+        std::env::var("PHONON_BUILD_ENGINE").ok().as_deref(),
+        on_path,
+    ) {
+        EngineBuild::OptedOut => {
+            eprintln!("native engine: not built (PHONON_BUILD_ENGINE=0)");
+            Ok(())
+        }
+        EngineBuild::MissingTools(missing) => {
+            eprintln!(
+                "native engine: not built, {} not found (brew install cmake ninja); \
+                 this build corrects and transcribes on MLX",
+                missing.join(", ")
+            );
+            Ok(())
+        }
+        EngineBuild::Build => {
+            eprintln!(
+                "building the native engine (the first build fetches and compiles llama.cpp)…"
+            );
+            let script = root.join("scripts/build-engine.sh");
+            let status = Command::new(&script)
+                .status()
+                .with_context(|| format!("run {}", script.display()))?;
+            if !status.success() {
+                bail!(
+                    "native engine build failed; fix the error above, or skip it with \
+                     PHONON_BUILD_ENGINE=0 phonon bar --rebuild"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 fn build_bar() -> Result<()> {
     let root = phonon_core::project_root();
     let bar = bar_root();
     if !bar.join("Package.swift").is_file() {
         bail!("missing bar package at {}", bar.display());
     }
+    build_engine(&root)?;
     let packager = root.join("scripts/package-bar.sh");
     let status = Command::new(&packager)
         .status()
@@ -847,4 +927,34 @@ fn bundled_app() -> Option<PathBuf> {
     (app.extension().and_then(|value| value.to_str()) == Some("app")
         && contents.join("MacOS/PhononBar").is_file())
     .then_some(app)
+}
+
+#[cfg(test)]
+mod engine_build_tests {
+    use super::{engine_build_plan, EngineBuild};
+
+    #[test]
+    fn builds_when_every_tool_is_there() {
+        assert_eq!(engine_build_plan(None, |_| true), EngineBuild::Build);
+        assert_eq!(engine_build_plan(Some("1"), |_| true), EngineBuild::Build);
+    }
+
+    #[test]
+    fn names_the_missing_tools() {
+        assert_eq!(
+            engine_build_plan(None, |tool| tool == "git"),
+            EngineBuild::MissingTools(vec!["cmake", "ninja"])
+        );
+    }
+
+    #[test]
+    fn zero_false_or_off_opts_out_even_with_the_tools() {
+        for value in ["0", "false", "off", " 0 "] {
+            assert_eq!(
+                engine_build_plan(Some(value), |_| true),
+                EngineBuild::OptedOut,
+                "{value:?}"
+            );
+        }
+    }
 }
