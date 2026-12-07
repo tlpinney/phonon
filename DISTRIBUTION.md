@@ -55,7 +55,9 @@ website.
   the native engine (`release-dmg.sh` fails without it).
 - The Homebrew formula builds from source and does not build the engine; it
   corrects on the MLX refiner. Run `scripts/build-engine.sh` before
-  `scripts/package-bar.sh` to bundle the engine in a source build.
+  `scripts/package-bar.sh` to bundle the engine in a source build;
+  `phonon bar --rebuild` does that itself when git, cmake and ninja are
+  installed (`PHONON_BUILD_ENGINE=0` skips it).
 - The DMG keeps the local model-download design and does not bundle model
   weights or user data.
 - From 1.0 the app checks GitHub's releases API once a day and tells the user

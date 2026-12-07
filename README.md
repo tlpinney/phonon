@@ -155,9 +155,16 @@ provider setting: there is no way to point it at a remote model.
 ## Build from source
 
 ```bash
+brew install cmake ninja   # for the native engine; without them the app runs on MLX
 cargo install --path crates/phonon-cli --force --root ~/.local
 phonon bar --rebuild   # once: builds and signs the app from this checkout
 ```
+
+`phonon bar --rebuild` also builds the native refiner engine and the Metal
+Parakeet helper (`scripts/build-engine.sh`) when git, cmake and ninja are
+installed, so a source build runs on the same engine as the release. The first
+build fetches and compiles llama.cpp at its pinned commit; later rebuilds
+recompile only the engine. `PHONON_BUILD_ENGINE=0` skips it.
 
 ## Commands
 
