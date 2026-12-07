@@ -1549,14 +1549,14 @@ fn physical_memory_bytes() -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// Streaming refine: PHONON_STREAM_REFINE ("1"/"true"/"on" or "0"/"false"/"off") when set,
-/// else the settings.json value (or the memory default when that is absent).
 /// Streaming refine for the chosen correction model: only the refiner streams
 /// (`polish_server.py` ignores `stream_commit` for Gemma), so Gemma is always off.
 fn stream_refine_for(model: phonon_llm::CorrectionModel, setting: bool) -> bool {
     model == phonon_llm::CorrectionModel::Refiner && setting
 }
 
+/// Streaming refine: PHONON_STREAM_REFINE ("1"/"true"/"on" or "0"/"false"/"off") when set,
+/// else the settings.json value (or the memory default when that is absent).
 fn stream_refine_setting(env: Option<String>, setting: bool) -> bool {
     match env
         .as_deref()
