@@ -1353,6 +1353,28 @@ struct SettingsView: View {
                 .toggleStyle(EmberSwitchStyle())
             }
             SettingRow(
+                "Correction model",
+                help: "Phonon refiner 1.7B runs on the native engine with writing modes and "
+                    + "streaming refine. Gemma 4 E2B (about 3.6 GB to download) runs on MLX "
+                    + "after you let go, without writing modes or streaming refine. Applies "
+                    + "the next time Phonon starts."
+            ) {
+                Picker("Correction model", selection: Binding(
+                    get: { store.settings.correctionModel },
+                    set: { value in
+                        store.updateSettings { $0.correctionModel = value }
+                        onSettingsChanged()
+                    }
+                )) {
+                    ForEach(CorrectionModel.allCases) { model in
+                        Text(model.title).tag(model)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+            }
+            SettingRow(
                 "Use screen context for spelling",
                 help: "Read the visible windows with on-device OCR to spell dictionary terms "
                     + "that are on screen. Screenshots are never saved."

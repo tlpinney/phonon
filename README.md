@@ -149,7 +149,13 @@ corrected text so far and the words just heard after it. It changes only while
 you speak, and words more than a dozen back stay put until key-up (Settings
 turns it off). Dictations of any length stream: past about 200 words the older
 sentences are corrected once and kept, so key-up stays short.
-`sidecar/polish_server.py` drives it. Correction is a pipeline stage, not a
+`sidecar/polish_server.py` drives it.
+
+On a Mac, Settings › Advanced › Correction model can switch to Gemma 4 E2B
+from Google instead. It is downloaded on first use (about 3.6 GB), runs on MLX
+with the prompt in `prompts/polish_v2.txt`, and corrects once you let go,
+without writing modes, the native engine or streaming refine. The choice
+applies the next time Phonon starts. Correction is a pipeline stage, not a
 provider setting: there is no way to point it at a remote model.
 
 ## Build from source

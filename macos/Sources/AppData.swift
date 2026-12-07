@@ -70,6 +70,9 @@ struct NativeSettings: Codable, Equatable {
     var writingStyle: WritingStyle
     /// Streaming refine; nil leaves it to the engine (on with 16 GB or more).
     var streamRefine: Bool?
+    /// Settings > Advanced > Correction model: Phonon's refiner (default) or Gemma 4 E2B.
+    /// The engine reads it from settings.json when it starts.
+    var correctionModel: CorrectionModel
     /// What the clipboard holds after a paste: the dictation (default, so ⌘V pastes it
     /// again) or what was copied before. Asked at first run with the privacy choices.
     var clipboardAfterPaste: ClipboardAfterPaste
@@ -127,6 +130,7 @@ struct NativeSettings: Codable, Equatable {
         case liveTextStyle = "live_text_style"
         case writingStyle = "writing_style"
         case streamRefine = "stream_refine"
+        case correctionModel = "correction_model"
         case clipboardAfterPaste = "clipboard_after_paste"
         case showInDock = "show_in_dock"
         case showIdleCapsule = "show_idle_capsule"
@@ -167,6 +171,7 @@ struct NativeSettings: Codable, Equatable {
         liveTextStyle: LiveTextStyle = .fade,
         writingStyle: WritingStyle = .app,
         streamRefine: Bool? = nil,
+        correctionModel: CorrectionModel = .refiner,
         clipboardAfterPaste: ClipboardAfterPaste = .dictation,
         showInDock: Bool = true,
         showIdleCapsule: Bool = true,
@@ -205,6 +210,7 @@ struct NativeSettings: Codable, Equatable {
         self.liveTextStyle = liveTextStyle
         self.writingStyle = writingStyle
         self.streamRefine = streamRefine
+        self.correctionModel = correctionModel
         self.clipboardAfterPaste = clipboardAfterPaste
         self.showInDock = showInDock
         self.showIdleCapsule = showIdleCapsule
@@ -299,6 +305,10 @@ struct NativeSettings: Codable, Equatable {
             (try? values.decodeIfPresent(String.self, forKey: .writingStyle))
             .flatMap { $0 }.flatMap(WritingStyle.init(rawValue:)) ?? .app
         streamRefine = try? values.decodeIfPresent(Bool.self, forKey: .streamRefine)
+        // Unknown values read as the refiner, as the engine reads them.
+        correctionModel =
+            (try? values.decodeIfPresent(String.self, forKey: .correctionModel))
+            .flatMap { $0 }.flatMap(CorrectionModel.init(rawValue:)) ?? .refiner
         clipboardAfterPaste =
             (try? values.decodeIfPresent(String.self, forKey: .clipboardAfterPaste))
             .flatMap { $0 }.flatMap(ClipboardAfterPaste.init(rawValue:)) ?? .dictation
@@ -449,6 +459,20 @@ enum ClipboardAfterPaste: String, Codable, CaseIterable, Identifiable {
 /// settings.json `writing_style`. `app` lets each app pick its mode (Discord,
 /// Slack and Teams casual, email formal, terminals and AI tools as prompts); the others
 /// use that one refiner mode everywhere.
+/// The correction model (settings.json `correction_model`, `phonon_llm::CorrectionModel`).
+enum CorrectionModel: String, Codable, CaseIterable, Identifiable {
+    case refiner, gemma
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .refiner: return "Phonon refiner"
+        case .gemma: return "Gemma 4 E2B"
+        }
+    }
+}
+
 enum WritingStyle: String, Codable, CaseIterable, Identifiable {
     case app, minimal, casual, formal
 

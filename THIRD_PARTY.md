@@ -38,19 +38,6 @@ packages are still downloaded into the user's normal caches on first launch.
   `android/.../Models.kt`; the encoder's weights are `encoder.int8.onnx.data`
   (609,820,416 bytes).
 
-## Gemma 4 E2B (optional correction model)
-
-- Source: <https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit>, revision
-  `238767527555cb75a05732a84dff5d6ba0dd6809`
-- Upstream model: Google Gemma 4 E2B instruction tuned,
-  <https://huggingface.co/google/gemma-4-E2B-it>
-- License: Apache-2.0, as Google lists it for `google/gemma-4-E2B-it`. The
-  mlx-community conversion's card metadata still says `gemma`; the 4-bit MLX
-  conversion is of the Apache-2.0 weights. Phonon downloads it unchanged.
-- Primary weight: `model.safetensors`
-- Size: 3,550,670,554 bytes
-- SHA-256: `038e39a37a7667373d2c3991375446b10c96ae1d717a68674870343db376b76e`
-
 ## Phonon refiner 1.7B
 
 - Source: <https://huggingface.co/Infatoshi/phonon-refiner-1.7b>
@@ -66,6 +53,20 @@ packages are still downloaded into the user's normal caches on first launch.
   rows. No personal dictations. The audio is not redistributed.
 - Files: the engine's GGUF target and DFlash2 drafter, and the MLX weights
   used when the engine cannot run. The model card lists sizes and checksums.
+
+## Gemma 4 E2B (optional correction model, macOS)
+
+- Source: <https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit>, revision
+  `238767527555cb75a05732a84dff5d6ba0dd6809`
+- Upstream model: Google Gemma 4 E2B instruction tuned,
+  <https://huggingface.co/google/gemma-4-E2B-it>
+- License: Apache-2.0, as Google lists it for `google/gemma-4-E2B-it`. The
+  mlx-community conversion's card metadata still says `gemma`; the 4-bit MLX
+  conversion is of the Apache-2.0 weights. Phonon downloads it unchanged, and
+  only when the user picks it in Settings.
+- Primary weight: `model.safetensors`
+- Size: 3,550,670,554 bytes
+- SHA-256: `038e39a37a7667373d2c3991375446b10c96ae1d717a68674870343db376b76e`
 
 ## llama.cpp and ggml
 

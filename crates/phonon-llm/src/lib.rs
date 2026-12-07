@@ -24,8 +24,8 @@ pub mod refiner_prompt;
 use anyhow::{bail, Context, Result};
 pub use paths::{
     bundled_engine, fluid1_available, fluid1_paths, fluid_drafter_dir, fluid_helper,
-    fluid_model_dir, polish_available, POLISH_MODEL_ID, POLISH_MODEL_REVISION,
-    POLISH_RUNTIME_REQUIREMENT,
+    fluid_model_dir, polish_available, GEMMA_MODEL_ID, GEMMA_MODEL_REVISION, POLISH_MODEL_ID,
+    POLISH_MODEL_REVISION, POLISH_RUNTIME_REQUIREMENT,
 };
 use paths::{polish_prompt, polish_script};
 use phonon_asr::{StderrTail, Waker};
@@ -135,6 +135,28 @@ pub struct PolishConfig {
     /// Refine while the speaker talks (SPEC "Streaming refine"); the sidecar reads it
     /// from PHONON_STREAM_REFINE.
     pub stream_refine: bool,
+    /// The correction model the user picked (settings.json `correction_model`).
+    pub correction_model: CorrectionModel,
+}
+
+/// The correction models a user can pick in Settings (settings.json `correction_model`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CorrectionModel {
+    /// Phonon's refiner (`POLISH_MODEL_ID`), or the user's own refiner when one is installed.
+    #[default]
+    Refiner,
+    /// Gemma 4 E2B on MLX (`GEMMA_MODEL_ID`).
+    Gemma,
+}
+
+impl CorrectionModel {
+    /// The settings.json value; anything but "gemma" (absent included) is the refiner.
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("gemma") => Self::Gemma,
+            _ => Self::Refiner,
+        }
+    }
 }
 
 impl Default for PolishConfig {
@@ -145,6 +167,7 @@ impl Default for PolishConfig {
             prefix_cache: true,
             model_dir: None,
             stream_refine: false,
+            correction_model: CorrectionModel::Refiner,
         }
     }
 }
@@ -186,11 +209,14 @@ impl PolishConfig {
         Self::default().with_env_overrides(None)
     }
 
-    /// The sidecar's `--model` and `--revision`: the user's own refiner
-    /// directory when one is configured (used as it is, including the engine
-    /// binary its `phonon_engine.json` names), otherwise the pinned public
-    /// refiner download.
+    /// The sidecar's `--model` and `--revision`: the pinned Gemma download when the
+    /// user picked Gemma; otherwise the user's own refiner directory when one is
+    /// configured (used as it is, including the engine binary its
+    /// `phonon_engine.json` names), otherwise the pinned public refiner download.
     pub fn model_and_revision(&self) -> (String, String) {
+        if self.correction_model == CorrectionModel::Gemma {
+            return (GEMMA_MODEL_ID.to_string(), GEMMA_MODEL_REVISION.to_string());
+        }
         match &self.model_dir {
             Some(dir) => (dir.display().to_string(), "local".to_string()),
             None => (
@@ -842,7 +868,10 @@ mod run_request_tests {
 
 #[cfg(test)]
 mod model_precedence_tests {
-    use super::{polish_model_override, PolishConfig, POLISH_MODEL_ID, POLISH_MODEL_REVISION};
+    use super::{
+        polish_model_override, CorrectionModel, PolishConfig, GEMMA_MODEL_ID, GEMMA_MODEL_REVISION,
+        POLISH_MODEL_ID, POLISH_MODEL_REVISION,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -864,6 +893,37 @@ mod model_precedence_tests {
                 POLISH_MODEL_REVISION.to_string()
             )
         );
+    }
+
+    #[test]
+    fn picking_gemma_runs_the_pinned_gemma_even_with_a_user_refiner() {
+        let gemma = (GEMMA_MODEL_ID.to_string(), GEMMA_MODEL_REVISION.to_string());
+        let config = PolishConfig {
+            correction_model: CorrectionModel::Gemma,
+            ..PolishConfig::default()
+        };
+        assert_eq!(config.model_and_revision(), gemma);
+        let with_refiner = PolishConfig {
+            correction_model: CorrectionModel::Gemma,
+            model_dir: Some(PathBuf::from("/tmp/refiner")),
+            ..PolishConfig::default()
+        };
+        assert_eq!(with_refiner.model_and_revision(), gemma);
+    }
+
+    #[test]
+    fn only_gemma_selects_gemma() {
+        assert_eq!(
+            CorrectionModel::from_setting(Some("gemma")),
+            CorrectionModel::Gemma
+        );
+        for other in [None, Some("refiner"), Some("Gemma"), Some("")] {
+            assert_eq!(
+                CorrectionModel::from_setting(other),
+                CorrectionModel::Refiner,
+                "{other:?}"
+            );
+        }
     }
 
     fn pinned() -> (String, String) {
@@ -907,6 +967,13 @@ mod model_precedence_tests {
             POLISH_MODEL_REVISION
         );
         assert!(pins["models"][POLISH_MODEL_ID]["files"]
+            .as_object()
+            .is_some_and(|files| !files.is_empty()));
+        assert_eq!(
+            pins["models"][GEMMA_MODEL_ID]["revision"],
+            GEMMA_MODEL_REVISION
+        );
+        assert!(pins["models"][GEMMA_MODEL_ID]["files"]
             .as_object()
             .is_some_and(|files| !files.is_empty()));
     }
