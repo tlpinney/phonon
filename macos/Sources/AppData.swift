@@ -439,9 +439,6 @@ enum ClipboardAfterPaste: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// settings.json `writing_style`. `app` lets each app pick its mode (Discord,
-/// Slack and Teams casual, email formal, terminals and AI tools as prompts); the others
-/// use that one refiner mode everywhere.
 /// The correction model (settings.json `correction_model`, `phonon_llm::CorrectionModel`).
 enum CorrectionModel: String, Codable, CaseIterable, Identifiable {
     case refiner, gemma
@@ -456,6 +453,9 @@ enum CorrectionModel: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// settings.json `writing_style`. `app` lets each app pick its mode (Discord,
+/// Slack and Teams casual, email formal, terminals and AI tools as prompts); the others
+/// use that one refiner mode everywhere.
 enum WritingStyle: String, Codable, CaseIterable, Identifiable {
     case app, minimal, casual, formal
 
