@@ -716,8 +716,12 @@ pub struct SettingsFile {
     pub stream_refine: Option<bool>,
     /// The correction model (Settings > Advanced > Correction model): "refiner" or
     /// "gemma" (`phonon_llm::CorrectionModel`). Absent or unknown: the refiner. Read when
-    /// the engine starts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// the engine starts. A value that is not a string reads as absent, as in the app.
+    #[serde(
+        default,
+        deserialize_with = "string_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub correction_model: Option<String>,
     /// Live text: show the corrected text so far above the bar while the key is held
     /// (each background refine replaces it). On by default since 1.0; needs streaming refine.
@@ -779,6 +783,15 @@ pub const DEFAULT_PROFILE_PREFIX: bool = false;
 
 fn default_profile_prefix() -> bool {
     DEFAULT_PROFILE_PREFIX
+}
+
+/// A string, or None for any other JSON value (a hand edit like `3` or `true`), so one
+/// wrong-typed key does not make the whole file unreadable.
+fn string_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().map(str::to_string))
 }
 
 fn default_true() -> bool {
@@ -2273,6 +2286,13 @@ mod tests {
         let gemma: SettingsFile =
             serde_json::from_str(r#"{"schema_version":2,"correction_model":"gemma"}"#).unwrap();
         assert_eq!(gemma.correction_model.as_deref(), Some("gemma"));
+        for odd in ["3", "true", "null", "{}"] {
+            let settings: SettingsFile = serde_json::from_str(&format!(
+                r#"{{"schema_version":2,"correction_model":{odd}}}"#
+            ))
+            .unwrap();
+            assert_eq!(settings.correction_model, None, "{odd}");
+        }
         assert!(gemma.extra.is_empty(), "a typed field, not an unknown key");
         let off: SettingsFile =
             serde_json::from_str(r#"{"schema_version":2,"stream_refine":false}"#).unwrap();

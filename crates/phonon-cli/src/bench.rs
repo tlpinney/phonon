@@ -108,7 +108,7 @@ pub fn run_bench(args: BenchArgs) -> Result<()> {
     println!();
 
     // ─── 2. shipped correction stage ──────────────────────────
-    println!("== stream 2: llm ({POLISH_MODEL_ID}) ==");
+    println!("== stream 2: llm ({}) ==", llm_model_label());
     if !args.skip_cold {
         match bench_llm_cold(&root, &clips[0]) {
             Ok((load_ms, first)) => println!(
@@ -270,6 +270,14 @@ pub fn run_bench(args: BenchArgs) -> Result<()> {
     println!("  polish always-on; no manual step");
 
     Ok(())
+}
+
+/// The correction model the bench runs: what `polish_config()` picks (Gemma, a local
+/// refiner or the public refiner), before developer environment overrides.
+fn llm_model_label() -> String {
+    phonon_core::data::polish_config()
+        .map(|config| config.model_and_revision().0)
+        .unwrap_or_else(|_| POLISH_MODEL_ID.to_string())
 }
 
 /// Fresh sidecar process: weight load, then the first request against it.
@@ -496,7 +504,7 @@ fn run_bench_json(
                 out.insert(
                     "llm_cold".into(),
                     json!({
-                        "model": POLISH_MODEL_ID,
+                        "model": llm_model_label(),
                         "load_ms": load_ms,
                         "first_request_ms": first.wall_ms,
                         "ttft_ms": first.ttft_ms,
@@ -515,7 +523,7 @@ fn run_bench_json(
             out.insert(
                 "llm_warm".into(),
                 json!({
-                    "model": POLISH_MODEL_ID,
+                    "model": llm_model_label(),
                     "warmup_ms": warmup_ms,
                     "runs": timings.iter().map(|t| json!({
                         "wall_ms": t.wall_ms,

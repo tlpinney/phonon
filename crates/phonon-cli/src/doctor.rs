@@ -1,11 +1,13 @@
 //! Quick dependency / model presence check for the local dictation stack.
 
 use anyhow::Result;
-use phonon_core::data::{list_recordings, polish_config, DictionaryFile, SettingsFile};
+use phonon_core::data::{
+    list_recordings, polish_config, DictionaryFile, PolishConfig, SettingsFile,
+};
 use phonon_core::project_root;
 use phonon_llm::{
-    bundled_engine, fluid1_available, polish_available, POLISH_MODEL_ID, POLISH_MODEL_REVISION,
-    POLISH_RUNTIME_REQUIREMENT,
+    bundled_engine, fluid1_available, polish_available, CorrectionModel, POLISH_MODEL_ID,
+    POLISH_MODEL_REVISION, POLISH_RUNTIME_REQUIREMENT,
 };
 
 pub fn run_doctor() -> Result<()> {
@@ -75,14 +77,28 @@ pub fn run_doctor() -> Result<()> {
         "required correction stage installed",
         polish_available(&root),
     );
-    match polish_config().ok().and_then(|config| config.model_dir) {
-        Some(dir) => println!("  correction model: local refiner {}", dir.display()),
-        None => println!(
+    let config = polish_config().ok();
+    let gemma = config
+        .as_ref()
+        .is_some_and(|config| config.correction_model == CorrectionModel::Gemma);
+    match &config {
+        Some(config) if gemma => {
+            let (model, revision) = config.model_and_revision();
+            println!("  correction model: {model}@{}", &revision[..7]);
+        }
+        Some(PolishConfig {
+            model_dir: Some(dir),
+            ..
+        }) => println!("  correction model: local refiner {}", dir.display()),
+        _ => println!(
             "  correction model: {POLISH_MODEL_ID}@{}",
             &POLISH_MODEL_REVISION[..7]
         ),
     }
     match bundled_engine(&root) {
+        _ if gemma => {
+            println!("  correction runtime: {POLISH_RUNTIME_REQUIREMENT} (Gemma runs on MLX)")
+        }
         Some((binary, _)) => println!(
             "  correction runtime: native engine {} (MLX fallback: {POLISH_RUNTIME_REQUIREMENT})",
             binary.display()

@@ -331,15 +331,20 @@ impl Engine {
         if !polish_available(root) {
             bail!("the required local correction runtime is missing from this install");
         }
+        let mut polish_config = data::polish_config()?;
         // Decided once per engine run and handed to both sidecars, which read it from
-        // PHONON_STREAM_REFINE in their environment: the environment, else settings.json,
-        // else on for Macs with 16 GB of memory or more.
-        let stream_refine = stream_refine_setting(
-            std::env::var("PHONON_STREAM_REFINE").ok(),
-            data::SettingsFile::load()
-                .ok()
-                .and_then(|settings| settings.stream_refine)
-                .unwrap_or_else(|| stream_refine_default(physical_memory_bytes())),
+        // PHONON_STREAM_REFINE in their environment: off for Gemma, which does not stream;
+        // otherwise the environment, else settings.json, else on for Macs with 16 GB of
+        // memory or more.
+        let stream_refine = stream_refine_for(
+            polish_config.correction_model,
+            stream_refine_setting(
+                std::env::var("PHONON_STREAM_REFINE").ok(),
+                data::SettingsFile::load()
+                    .ok()
+                    .and_then(|settings| settings.stream_refine)
+                    .unwrap_or_else(|| stream_refine_default(physical_memory_bytes())),
+            ),
         );
         eprintln!(
             "phonon engine: streaming refine {}",
@@ -352,7 +357,6 @@ impl Engine {
         {
             eprintln!("phonon engine: ASR dictionary terms not sent: {error:#}");
         }
-        let mut polish_config = data::polish_config()?;
         polish_config.stream_refine = stream_refine;
         let polisher = PolishSidecar::spawn_with(root, &polish_config)?
             .context("the required local correction runtime could not start")?;
@@ -1746,6 +1750,12 @@ fn physical_memory_bytes() -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+/// Streaming refine for the chosen correction model: only the refiner streams
+/// (`polish_server.py` ignores `stream_commit` for Gemma), so Gemma is always off.
+fn stream_refine_for(model: phonon_llm::CorrectionModel, setting: bool) -> bool {
+    model == phonon_llm::CorrectionModel::Refiner && setting
+}
+
 /// Streaming refine: PHONON_STREAM_REFINE ("1"/"true"/"on" or "0"/"false"/"off") when set,
 /// else the settings.json value (or the memory default when that is absent).
 fn stream_refine_setting(env: Option<String>, setting: bool) -> bool {
@@ -2216,7 +2226,7 @@ mod tests {
     use super::{
         asr_smoke_passed, llm_audio_smoke_passed, llm_checking_message, llm_loading_pct,
         llm_prime_passed, llm_smoke_passed, physical_memory_bytes, safe_polish_output,
-        stream_refine_default, stream_refine_setting, StreamFinish,
+        stream_refine_default, stream_refine_for, stream_refine_setting, StreamFinish,
     };
     use super::{draft_json, draft_source, finish_correction, stream_commit_json, EngineEvent};
     use crate::app_context::AppCategory;
@@ -2603,6 +2613,15 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(physical_memory_bytes().is_some_and(|bytes| bytes >= 4 << 30));
         }
+    }
+
+    #[test]
+    fn gemma_never_streams() {
+        use phonon_llm::CorrectionModel;
+        assert!(stream_refine_for(CorrectionModel::Refiner, true));
+        assert!(!stream_refine_for(CorrectionModel::Refiner, false));
+        assert!(!stream_refine_for(CorrectionModel::Gemma, true));
+        assert!(!stream_refine_for(CorrectionModel::Gemma, false));
     }
 
     #[test]
