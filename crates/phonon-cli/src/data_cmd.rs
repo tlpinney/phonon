@@ -671,12 +671,18 @@ pub fn list_suggestions(json: bool) -> Result<()> {
         return Ok(());
     }
     for recording in &pending {
-        let Some(suggestion) = &recording.suggested_intended else { continue };
+        let Some(suggestion) = &recording.suggested_intended else {
+            continue;
+        };
         println!("{}", recording.id);
         println!("  typed:    {}", recording.final_transcript);
         println!("  meant?    {}", suggestion.text);
         for fix in &suggestion.fixes {
-            let term = if phonon_core::data::looks_like_term(&fix.meant) { "  (term)" } else { "" };
+            let term = if phonon_core::data::looks_like_term(&fix.meant) {
+                "  (term)"
+            } else {
+                ""
+            };
             println!("    {} -> {}{term}", fix.heard, fix.meant);
         }
     }

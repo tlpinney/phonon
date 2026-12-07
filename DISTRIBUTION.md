@@ -3,7 +3,7 @@
 Phonon's public release is installed from its Homebrew tap (a cask for the
 signed DMG, and a formula that builds from source) or from the DMG on GitHub
 releases. Model weights are not stored in the repository; the app downloads the
-open Parakeet and Gemma 4 E2B weights on first launch. Tagged
+open Parakeet weights and Phonon's public refiner on first launch. Tagged
 releases provide a Developer ID-signed and notarized DMG.
 
 ## Runtime layout
@@ -12,30 +12,31 @@ releases provide a Developer ID-signed and notarized DMG.
   runtime, both sidecars, the native refiner engine (`Contents/Helpers/pe`,
   with its Metal shader sources in `Contents/Resources/engine`), the prompt,
   the English word list, the startup audio fixture, and third-party notices.
-- ASR uses the stock `mlx-community/parakeet-tdt-0.6b-v2` model, pinned by
-  revision. It is public, ungated, CC-BY-4.0, and approximately 2.5 GB.
-- Correction uses Gemma 4 E2B, `mlx-community/gemma-4-e2b-it-4bit`, pinned by
-  revision (`crates/phonon-llm/src/paths.rs`). It is Apache-2.0 and
-  approximately 3.55 GB, so first launch downloads roughly 6.0 GB in total,
-  plus `uv`'s Python packages. It runs on MLX (`mlx-lm==0.31.3`) and does not
-  use the native engine, writing modes or streaming refine.
-- Phonon's public refiner, `Infatoshi/phonon-refiner-1.7b`, can be selected: set
-  `PHONON_POLISH_MODEL=Infatoshi/phonon-refiner-1.7b` and
-  `PHONON_POLISH_REVISION=2b0ab74bee7ab7cf364695bbe44f64ce4c47439e`
-  (noted in `paths.rs`). It is fine-tuned from
+- ASR uses Phonon's fine-tuned Parakeet, the same files as Windows and Linux:
+  `Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx` (int8 ONNX, CC BY-SA 4.0,
+  about 0.66 GB), pinned by revision and sha256, plus the config and tokenizer
+  files of `mlx-community/parakeet-tdt-0.6b-v2` (CC BY 4.0). On first launch
+  the ASR sidecar converts it to the MLX layout (`sidecar/asr_convert.py`,
+  about 1.2 GB in Phonon's data folder) and checks the result's pinned sha256.
+- Correction uses Phonon's public refiner, `Infatoshi/phonon-refiner-1.7b`,
+  pinned by revision (`crates/phonon-llm/src/paths.rs`). It is fine-tuned from
   LiquidAI/LFM3-1.7B on transcripts of public audio and synthetic transcripts
   (no personal dictations) and is distributed under the LFM Open License
   v1.0. It takes a writing-mode line chosen from the target app (minimal,
   casual, formal, prompt) and lists those lines in `phonon_refiner.json`. One repository holds what the app needs, approximately
   2.4 GB: the engine's GGUF target and DFlash2 drafter (`phonon_engine.json`),
-  and the same refiner as MLX weights.
-- When selected, the sidecar runs the refiner on the bundled engine. When the engine cannot
+  and the same refiner as MLX weights. First launch therefore downloads roughly
+  4.9 GB in total, plus `uv`'s Python packages.
+- The sidecar runs the refiner on the bundled engine. When the engine cannot
   start on a Mac, or its first request does not return real text, the sidecar
   loads the MLX weights from the same download instead (`mlx-lm==0.31.3`);
   dictation is the same text path, only slower. The startup window says so.
 - A refiner trained on the owner's own dictations, under
   `~/Library/Application Support/Phonon/models/refiner/`, replaces the
   download on that Mac only. It is never published.
+- Gemma 4 E2B is no longer downloaded. A developer can still compare against
+  it with `PHONON_POLISH_MODEL=mlx-community/gemma-4-e2b-it-4bit` and
+  `PHONON_POLISH_REVISION=238767527555cb75a05732a84dff5d6ba0dd6809`.
 - Production Phonon does not redistribute FluidVoice or its private MLX helper,
   and does not depend on either. The fluid-1 baseline remains reachable behind
   `PHONON_POLISH_BACKEND=fluid` and `phonon bench --baseline` for local
@@ -63,8 +64,9 @@ website.
 
 ## The native refiner engine
 
-`engine/` holds its source (`pe.mm`, `gguf.cpp`, and the Metal shaders it
-compiles at startup). It links llama.cpp, MIT, at upstream commit
+`engine/` holds its source (`pe.mm`, `gguf.cpp`); the Metal shaders it
+compiles at startup are in `kernels/metal/refiner/` (`mk.metal`, `df.metal`), and
+the Parakeet helper's in `kernels/metal/asr/`. It links llama.cpp, MIT, at upstream commit
 `39febd2adb947b70da35e95f9351b3bf58ad170a` with
 `third_party/llama.cpp/phonon-engine.patch` applied. `scripts/build-engine.sh`
 fetches that commit, applies the patch and builds `target/engine/pe` for the
@@ -103,6 +105,6 @@ updated developer agreement to accept at developer.apple.com.
 
 The script refuses the placeholder refiner revision, builds the app with the
 engine, signs nested executables and the bundle with hardened runtime and
-secure timestamps, creates and signs `bar/dist/Phonon.dmg`, submits it to
+secure timestamps, creates and signs `macos/dist/Phonon.dmg`, submits it to
 Apple, saves the notarization log, staples the ticket, and verifies the final
 artifact with Gatekeeper.

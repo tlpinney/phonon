@@ -12,6 +12,10 @@ path = "src/main.rs"
 [package.metadata.winresource]
 OriginalFilename = "phonon-win.exe"
 
+[features]
+# QA builds only: also accept backend manifests signed with the public RFC 8032 test key (backends.rs).
+backend-test-key = []
+
 [dependencies]
 anyhow.workspace = true
 # The 0.6 default is libbz2-rs-sys (pure Rust); do not enable bzip2-sys.
@@ -19,7 +23,15 @@ bzip2 = "0.6"
 clap = { version = "4", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hound = "3"
+# .tar.xz backend bundles (fetch.rs): pure Rust, about 15% smaller downloads than bzip2.
+lzma-rs = "0.3"
+libloading = "0.8"
+# Backend manifest signatures (backends.rs). Pure Rust, no dependencies without its default features.
+ed25519-compact = { version = "2", default-features = false, features = ["std"] }
 phonon-hotkey = { path = "../phonon-hotkey" }
+# The personal dictionary's file format and matching (dictionary.rs), shared with the Mac.
+phonon-core = { path = "../phonon-core" }
+phonon-llm = { path = "../phonon-llm" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
@@ -30,7 +42,36 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 native-tls = "0.2"
 ureq = { version = "2", default-features = false, features = ["json", "gzip", "native-tls"] }
 
-[target.'cfg(windows)'.build-dependencies]
+# The settings window (src/window.rs), a separate `settings` process; the resident app never calls it.
+# Linux: OpenGL through glow; winit and glutin open libEGL/libGL, libxkbcommon, libwayland-client and
+# the X11 libraries at run time (dlopen), so the binary links nothing new.
+[target.'cfg(target_os = "linux")'.dependencies.eframe]
+version = "0.37"
+default-features = false
+# no "clipboard": its Wayland half adds a megabyte; Copy uses arboard, which the app already links
+features = ["glow", "default_fonts", "x11", "wayland"]
+
+# Windows: Direct3D 12 through wgpu. A Windows without a GPU driver (a VM, a basic display adapter) has
+# only OpenGL 1.1, which glow cannot use; Direct3D 12 falls back to the WARP software rasterizer.
+# Only the Direct3D 12 backend and the WGSL front end are built (wgpu's defaults add Vulkan and GLES).
+[target.'cfg(windows)'.dependencies.eframe]
+version = "0.37"
+default-features = false
+features = ["wgpu_no_default_features", "default_fonts", "clipboard"]
+
+[target.'cfg(windows)'.dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["std", "dx12", "wgsl"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+# build.rs embeds the icon and version resource whenever the target is Windows, including cross builds (llvm-rc)
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
@@ -40,12 +81,18 @@ cpal = "0.15"
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Console",
     "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Registry",
+    # GetTickCount, the clock of LASTINPUTINFO, for the keyboard hook's watchdog (win/hook.rs)
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

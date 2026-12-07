@@ -46,13 +46,18 @@ impl Component {
 }
 
 pub const SHERPA_VERSION: &str = "1.13.6";
-pub const LLAMA_BUILD: &str = "b10726";
-pub const ASR_MODEL_ID: &str = "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8";
-pub const ASR_MODEL_REVISION: &str = "1ab9323565ddb038682214b292f588070a538ce2";
-pub const POLISH_MODEL_ID: &str = "google/gemma-4-E2B-it-qat-q4_0-gguf";
-pub const POLISH_MODEL_REVISION: &str = "675cff42a74c774d6cb76f76d8eacb49b48c9b93";
+/// Same llama.cpp as the iPhone and Android builds; b10726 did not know the refiner's `lfm3` architecture.
+pub const LLAMA_BUILD: &str = "b12132";
+pub const ASR_MODEL_ID: &str = "Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx";
+pub const ASR_MODEL_REVISION: &str = "76fbda42bfcf7be26cca2488f8fe38ea4328f755";
+/// Phonon's public refiner; the repository is the macOS constant.
+pub use phonon_llm::POLISH_MODEL_ID;
+/// The revision Windows and Linux fetch: the Phonon 1.1 refiner (en_v6_avg), the same commit and GGUF as
+/// macOS (`phonon_llm::POLISH_MODEL_REVISION`) and Android. Their prompt has no On-screen or Before-cursor
+/// line: they have neither text (`phonon_llm::refiner_prompt`).
+pub const POLISH_MODEL_REVISION: &str = "2a2f6ef99da599e7db244905faf7da77ce3755d1";
 /// The GGUF file name inside the correction model directory.
-pub const POLISH_GGUF: &str = "gemma-4-E2B_q4_0-it.gguf";
+pub const POLISH_GGUF: &str = "phonon-refiner-1.7b-Q4_K_S-e4.gguf";
 
 /// sherpa-onnx command line tools and the ONNX Runtime they load.
 #[cfg(not(target_os = "linux"))]
@@ -74,14 +79,17 @@ pub const SHERPA_RUNTIME: Component = Component {
 /// llama.cpp CPU build. The x64 CPU zip carries every ggml CPU backend variant,
 /// so one artifact covers Sandy Bridge through Zen 4.
 #[cfg(not(target_os = "linux"))]
+// The Vulkan build: every CPU backend of the CPU build plus ggml-vulkan.dll, loaded
+// at run time. Without a Vulkan driver that DLL does not load and the server runs on
+// the CPU exactly as the CPU build did; with a discrete GPU, polish.rs offloads to it.
 pub const LLAMA_RUNTIME: Component = Component {
-    dir: "runtime/llama-b10726",
+    dir: "runtime/llama-b12132-vulkan",
     label: "correction runtime",
     assets: &[Asset {
-        name: "llama-win-cpu-x64.zip",
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b10726/llama-b10726-bin-win-cpu-x64.zip",
-        sha256: "92f527b1b1ccf30c7d87fddb583294ef995d1f249d183e79f6ef2c51b5d7c40d",
-        bytes: 18_367_585,
+        name: "llama-win-vulkan-x64.zip",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12132/llama-b12132-bin-win-vulkan-x64.zip",
+        sha256: "a2bbf7c46695bca2d3baa1919c64975061234dc9ea56a571f2f070704bbd5516",
+        bytes: 37_678_209,
     }],
     unpack: Unpack::Archive { strip_to: "" },
     sentinel: "llama-server.exe",
@@ -104,48 +112,58 @@ pub const SHERPA_RUNTIME: Component = Component {
     sentinel: "bin/sherpa-onnx-offline",
 };
 
-/// The pinned Ubuntu CPU release is a tar.gz, not a zip.
+/// The pinned Ubuntu Vulkan release (a tar.gz): every CPU backend of the CPU release plus
+/// libggml-vulkan.so, loaded at run time. Without a Vulkan driver (libvulkan.so.1 and an ICD)
+/// that library does not load and the server runs on the CPU exactly as the CPU release did.
 #[cfg(target_os = "linux")]
 pub const LLAMA_RUNTIME: Component = Component {
-    dir: "runtime/llama-b10726-linux-x64",
+    dir: "runtime/llama-b12132-linux-vulkan-x64",
     label: "correction runtime",
     assets: &[Asset {
-        name: "llama-ubuntu-x64.tar.gz",
-        url: "https://github.com/ggml-org/llama.cpp/releases/download/b10726/llama-b10726-bin-ubuntu-x64.tar.gz",
-        sha256: "d3c4e406b2911c8c75d2d0858459645960f8f592c1ab372d565cf145b870c901",
-        bytes: 16_702_536,
+        name: "llama-ubuntu-vulkan-x64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12132/llama-b12132-bin-ubuntu-vulkan-x64.tar.gz",
+        sha256: "ff02b3e3535b0b195d846846ff8a88175bf938a5c0415fb562a7587004756109",
+        bytes: 35_887_664,
     }],
-    unpack: Unpack::Archive { strip_to: "llama-b10726" },
+    unpack: Unpack::Archive { strip_to: "llama-b12132" },
     sentinel: "llama-server",
 };
 
-/// Parakeet TDT 0.6b v2, the same acoustic model the macOS build runs, exported
-/// to ONNX and quantised to int8 for CPU.
+/// Parakeet TDT 0.6b v2 with Phonon's N8avg LoRA merged (trained on public speech only), exported to ONNX and
+/// quantised to int8 for CPU: -0.49 WER [-0.71, -0.28] against the stock int8 export on 578 real dictation clips.
+/// The encoder's weights are a separate `encoder.int8.onnx.data` beside it, which onnxruntime maps from disk.
+/// Decoder, joiner and tokens are byte-identical to the stock export. The Android keyboard downloads the same files.
 pub const ASR_MODEL: Component = Component {
-    dir: "models/parakeet-tdt-0.6b-v2-int8",
+    dir: "models/parakeet-tdt-0.6b-v2-n8avg-int8",
     label: "speech recognition model",
     assets: &[
         Asset {
             name: "encoder.int8.onnx",
-            url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/1ab9323565ddb038682214b292f588070a538ce2/encoder.int8.onnx",
-            sha256: "a32b12d17bbbc309d0686fbbcc2987b5e9b8333a7da83fa6b089f0a2acd651ab",
-            bytes: 652_184_296,
+            url: "https://huggingface.co/Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx/resolve/76fbda42bfcf7be26cca2488f8fe38ea4328f755/encoder.int8.onnx",
+            sha256: "5c0a15da8929acd0ddd559471a201bd8ede3bbe2a7f2df6f606d68b8b73f52bb",
+            bytes: 42_405_802,
+        },
+        Asset {
+            name: "encoder.int8.onnx.data",
+            url: "https://huggingface.co/Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx/resolve/76fbda42bfcf7be26cca2488f8fe38ea4328f755/encoder.int8.onnx.data",
+            sha256: "f91c1c8d1c8269c9d21d4d23e7590b924243ce6036a1ff787e0e1beb515dabca",
+            bytes: 609_820_416,
         },
         Asset {
             name: "decoder.int8.onnx",
-            url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/1ab9323565ddb038682214b292f588070a538ce2/decoder.int8.onnx",
+            url: "https://huggingface.co/Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx/resolve/76fbda42bfcf7be26cca2488f8fe38ea4328f755/decoder.int8.onnx",
             sha256: "b6bb64963457237b900e496ee9994b59294526439fbcc1fecf705b31a15c6b4e",
             bytes: 7_257_753,
         },
         Asset {
             name: "joiner.int8.onnx",
-            url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/1ab9323565ddb038682214b292f588070a538ce2/joiner.int8.onnx",
+            url: "https://huggingface.co/Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx/resolve/76fbda42bfcf7be26cca2488f8fe38ea4328f755/joiner.int8.onnx",
             sha256: "7946164367946e7f9f29a122407c3252b680dbae9a51343eb2488d057c3c43d2",
             bytes: 1_739_080,
         },
         Asset {
             name: "tokens.txt",
-            url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/1ab9323565ddb038682214b292f588070a538ce2/tokens.txt",
+            url: "https://huggingface.co/Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx/resolve/76fbda42bfcf7be26cca2488f8fe38ea4328f755/tokens.txt",
             sha256: "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
             bytes: 9_384,
         },
@@ -154,16 +172,16 @@ pub const ASR_MODEL: Component = Component {
     sentinel: "encoder.int8.onnx",
 };
 
-/// Gemma 4 E2B instruction tuned, Google's own quantisation-aware q4_0 GGUF.
-/// This is the same model family the macOS build corrects with.
+/// The Phonon refiner (fine-tuned LFM3-1.7B), Q4_K_S with 4-bit embeddings and head: the same file the iPhone
+/// and Android builds run.
 pub const POLISH_MODEL: Component = Component {
-    dir: "models/gemma-4-E2B-it-qat-q4_0",
+    dir: "models/phonon-refiner-1.7b-2a2f6ef",
     label: "correction model",
     assets: &[Asset {
         name: POLISH_GGUF,
-        url: "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/resolve/675cff42a74c774d6cb76f76d8eacb49b48c9b93/gemma-4-E2B_q4_0-it.gguf",
-        sha256: "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
-        bytes: 3_349_516_256,
+        url: "https://huggingface.co/Infatoshi/phonon-refiner-1.7b/resolve/2a2f6ef99da599e7db244905faf7da77ce3755d1/phonon-refiner-1.7b-Q4_K_S-e4.gguf",
+        sha256: "045581797a659425708fce1c100d1db313597064278537e85b6cd46e3a110e68",
+        bytes: 988_453_504,
     }],
     unpack: Unpack::None,
     sentinel: POLISH_GGUF,
@@ -172,6 +190,26 @@ pub const POLISH_MODEL: Component = Component {
 /// Everything first run must fetch, in the order it is fetched. Runtimes come
 /// first because they are small: a user with a slow link sees progress quickly.
 pub const ALL: &[Component] = &[SHERPA_RUNTIME, LLAMA_RUNTIME, ASR_MODEL, POLISH_MODEL];
+
+/// Data folders of earlier versions that `fetch::ensure_all` removes once the
+/// current components are in place: the stock Parakeet export (replaced by
+/// N8avg), earlier refiners (replaced by the 1.1 refiner) and, on Windows,
+/// the CPU-only llama.cpp runtime (replaced by the Vulkan build, which carries
+/// the same CPU backends).
+#[cfg(windows)]
+pub const SUPERSEDED: &[&str] = &[
+    "runtime/llama-b12132",
+    "models/parakeet-tdt-0.6b-v2-int8",
+    "models/phonon-refiner-1.7b-2b0ab74",
+    "models/phonon-refiner-1.7b-f5e269a",
+];
+#[cfg(not(windows))]
+pub const SUPERSEDED: &[&str] = &[
+    "runtime/llama-b12132-linux-x64",
+    "models/parakeet-tdt-0.6b-v2-int8",
+    "models/phonon-refiner-1.7b-2b0ab74",
+    "models/phonon-refiner-1.7b-f5e269a",
+];
 
 /// Total first-run download in bytes.
 pub fn total_bytes() -> u64 {
@@ -229,6 +267,18 @@ mod tests {
 
     /// Every URL must name the pinned revision or tag. An unpinned URL would let
     /// an upstream re-upload change what a user runs.
+    /// The refiner URL is a literal (const strings cannot be concatenated); it must name the shared constants.
+    #[test]
+    fn the_refiner_url_matches_the_shared_pin() {
+        let url = POLISH_MODEL.assets[0].url;
+        assert!(
+            url.contains(&format!(
+                "/{POLISH_MODEL_ID}/resolve/{POLISH_MODEL_REVISION}/{POLISH_GGUF}"
+            )),
+            "{url}"
+        );
+    }
+
     #[test]
     fn every_url_is_pinned() {
         for component in ALL {
@@ -259,10 +309,10 @@ mod tests {
 
     /// The README and the website quote this number. Keep it honest.
     #[test]
-    fn first_run_download_is_about_four_gigabytes() {
+    fn first_run_download_is_about_one_point_six_gigabytes() {
         let total = total_bytes();
         assert!(
-            (3_500_000_000..4_500_000_000).contains(&total),
+            (1_500_000_000..1_800_000_000).contains(&total),
             "first-run download is {}, update the documented figure",
             human_bytes(total)
         );

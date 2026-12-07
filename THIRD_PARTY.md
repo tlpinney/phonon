@@ -24,7 +24,21 @@ packages are still downloaded into the user's normal caches on first launch.
 - Size: 2,471,559,904 bytes
 - SHA-256: `b958c37a6baa6874a279108755c8f2818e27bf647d72d54800a234a421341dfe`
 
-## Gemma 4 E2B (default correction model)
+## Phonon ASR: Parakeet TDT 0.6B v2 + N8avg, int8 ONNX (Windows, Linux, Android)
+
+- Source: <https://huggingface.co/Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx>,
+  revision `76fbda42bfcf7be26cca2488f8fe38ea4328f755`
+- Upstream model: NVIDIA Parakeet TDT 0.6B v2 (CC-BY-4.0), with Phonon's N8avg
+  LoRA merged; exported in the layout of
+  <https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8>
+  (CC-BY-4.0). Trained on GLOBE (CC0), LibriSpeech (CC-BY-4.0), YODAS2 and
+  CC BY YouTube clips, and EdAcc (CC-BY-SA-4.0).
+- License: CC-BY-SA-4.0.
+- Files and SHA-256: `crates/phonon-win/src/manifest.rs` (`ASR_MODEL`) and
+  `android/.../Models.kt`; the encoder's weights are `encoder.int8.onnx.data`
+  (609,820,416 bytes).
+
+## Gemma 4 E2B (optional correction model)
 
 - Source: <https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit>, revision
   `238767527555cb75a05732a84dff5d6ba0dd6809`
@@ -65,6 +79,12 @@ statically links llama.cpp's tokenizer, prompt prefill and drafter code. The
 app carries the license at `Contents/Resources/licenses/llama.cpp/`, together
 with the license of nlohmann/json (MIT, `LICENSE-jsonhpp`), which llama.cpp
 vendors.
+
+Meeting transcript cleanup on macOS runs the unmodified llama.cpp release
+`b12132` (`llama-b12132-bin-macos-arm64.tar.gz`, 16,671,755 bytes, SHA-256
+`0f7b107b860d3e9b7066ddc2b90e2f417641a4fd5f37355a603a1e52a98dc461`, MIT; the
+archive carries its own `LICENSE`). It is not bundled: the app downloads it on
+first use into `Application Support/Phonon/runtime/llama-b12132-macos-arm64/`.
 
 ## mlx-lm LFM3 model definition
 

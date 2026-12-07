@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DATA_SCHEMA_VERSION: u32 = 1;
+/// Matches `NativeSettings.currentSchemaVersion` in `macos/Sources/AppData.swift`.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DictionaryEntry {
@@ -34,6 +36,18 @@ impl DictionaryEntry {
     }
 }
 
+/// One term for the ASR sidecar to favor, with the ways it may be said
+/// (`{"cmd":"terms","entries":[{"term":..,"spoken_forms":[..]}]}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrTermEntry {
+    pub term: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spoken_forms: Vec<String>,
+}
+
+/// Most unfamiliar screen terms one dictation carries (ASR biasing and the envelope).
+pub const MAX_SCREEN_TERMS: usize = 24;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DictionaryFile {
     pub schema_version: u32,
@@ -53,15 +67,25 @@ impl Default for DictionaryFile {
 
 impl DictionaryFile {
     pub fn load() -> Result<Self> {
-        let path = dictionary_path()?;
+        Self::load_from(&dictionary_path()?)
+    }
+
+    /// `load` from a file of the caller's choosing (Windows and Linux keep
+    /// `dictionary.json` in their own data root); no file is an empty dictionary.
+    pub fn load_from(path: &Path) -> Result<Self> {
         if !path.is_file() {
             return Ok(Self::default());
         }
-        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
     }
 
     pub fn save(&mut self) -> Result<()> {
+        self.save_to(&dictionary_path()?)
+    }
+
+    /// `save` to a file of the caller's choosing: sorted, stamped, written atomically.
+    pub fn save_to(&mut self, path: &Path) -> Result<()> {
         self.schema_version = DATA_SCHEMA_VERSION;
         self.updated_at_unix_ms = now_unix_ms();
         self.entries.sort_by(|a, b| {
@@ -70,7 +94,7 @@ impl DictionaryFile {
                 .cmp(&b.phrase.to_lowercase())
                 .then_with(|| a.replacement.cmp(&b.replacement))
         });
-        write_json_atomic(&dictionary_path()?, self)
+        write_json_atomic(path, self)
     }
 
     pub fn merge(&mut self, incoming: impl IntoIterator<Item = DictionaryEntry>) -> usize {
@@ -160,18 +184,91 @@ impl DictionaryFile {
         matches.into_iter().map(|(entry, _)| entry).collect()
     }
 
+    /// Entries ordered by starred first, then highest usage count, keeping file order on ties.
+    fn asr_ordered_entries(&self) -> Vec<&DictionaryEntry> {
+        let mut entries: Vec<&DictionaryEntry> = self.entries.iter().collect();
+        entries.sort_by(|a, b| {
+            b.starred
+                .cmp(&a.starred)
+                .then_with(|| b.usage_count.cmp(&a.usage_count))
+        });
+        entries
+    }
+
+    /// Ordinary single lowercase English words (`table`, `feed`) are skipped for ASR boosting;
+    /// capitalized proper nouns (`Tetra`, `Claude`, `Claude Code`, `Opus`, `Codex`) and entries
+    /// with explicit spoken forms or replacements are kept, matching `sidecar/asr_terms.py`.
+    fn include_in_asr(entry: &DictionaryEntry) -> bool {
+        let term = entry.canonical().trim();
+        if term.is_empty() {
+            return false;
+        }
+        if !entry.spoken_forms.is_empty() || entry.replacement.is_some() {
+            return true;
+        }
+        let plain_lowercase_word = term
+            .chars()
+            .all(|character| character.is_alphabetic() && character.is_lowercase());
+        !(plain_lowercase_word && is_ordinary_english(term))
+    }
+
     /// The written forms speech recognition boosts (the ASR sidecar's `terms`): each
-    /// entry's canonical spelling once, minus ordinary English, which the recognizer
-    /// already spells right and which a boost could only insert where it was not said.
+    /// entry's canonical spelling once, minus plain lowercase ordinary English words.
     pub fn asr_terms(&self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
-        self.entries
-            .iter()
+        self.asr_ordered_entries()
+            .into_iter()
+            .filter(|entry| Self::include_in_asr(entry))
             .map(|entry| entry.canonical().trim())
-            .filter(|term| !term.is_empty() && !is_ordinary_english(term))
             .filter(|term| seen.insert(term.to_string()))
             .map(str::to_string)
             .collect()
+    }
+
+    /// `asr_terms` with what each term may sound like (the ASR sidecar's `entries`): the
+    /// entry's spoken forms plus, for a replacement, the phrase it replaces. Same terms in
+    /// the same order as `asr_terms`; entries sharing a term pool their forms.
+    pub fn asr_term_entries(&self) -> Vec<AsrTermEntry> {
+        let mut out: Vec<AsrTermEntry> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for entry in self.asr_ordered_entries() {
+            if !Self::include_in_asr(entry) {
+                continue;
+            }
+            let term = entry.canonical().trim();
+            let slot = *index.entry(term.to_string()).or_insert_with(|| {
+                out.push(AsrTermEntry {
+                    term: term.to_string(),
+                    spoken_forms: Vec::new(),
+                });
+                out.len() - 1
+            });
+            let target = &mut out[slot];
+            let replaced = entry
+                .replacement
+                .as_ref()
+                .map(|_| entry.phrase.as_str())
+                .into_iter();
+            for form in entry
+                .spoken_forms
+                .iter()
+                .map(String::as_str)
+                .chain(replaced)
+            {
+                let form = form.trim();
+                if form.is_empty()
+                    || form.eq_ignore_ascii_case(&target.term)
+                    || target
+                        .spoken_forms
+                        .iter()
+                        .any(|seen| seen.eq_ignore_ascii_case(form))
+                {
+                    continue;
+                }
+                target.spoken_forms.push(form.to_string());
+            }
+        }
+        out
     }
 
     pub fn prepare_polish_input(&self, transcript: &str) -> String {
@@ -179,28 +276,46 @@ impl DictionaryFile {
     }
 
     pub fn prepare_polish_input_with_context(&self, transcript: &str, screen_text: &str) -> String {
-        self.prepare_polish_input_with_session(transcript, screen_text, &[])
+        self.prepare_polish_input_with_terms(transcript, screen_text, &[], &[])
+    }
+
+    /// The dictionary envelope, with `extra_screen_terms` (unfamiliar terms read off the
+    /// screen at key down, `extract_screen_terms`) added to `screen_confirmed_terms` even
+    /// when the dictionary does not hold them. Without extras this is exactly
+    /// `prepare_polish_input_with_context` as it always was.
+    pub fn prepare_polish_input_with_screen_terms(
+        &self,
+        transcript: &str,
+        screen_text: &str,
+        extra_screen_terms: &[String],
+    ) -> String {
+        self.prepare_polish_input_with_terms(transcript, screen_text, extra_screen_terms, &[])
     }
 
     /// The envelope with the session dictionary too: `session_terms`, the terms of the AI
     /// coding session the speaker is dictating into that the transcript plausibly says
-    /// (`session_context`). The line is present only when there are some, so an envelope
-    /// without them is the same as before; with them, an empty dictionary still gets one.
+    /// (`session_context`).
     pub fn prepare_polish_input_with_session(
         &self,
         transcript: &str,
         screen_text: &str,
         session_terms: &[String],
     ) -> String {
-        if self.entries.is_empty() {
-            if session_terms.is_empty() {
-                return transcript.to_string();
-            }
-            return format!(
-                "<phonon_dictionary>\ncanonical_terms: \nlikely_terms: \nscreen_confirmed_terms: \nsession_terms: {}\nphonetic_matches: \nexact_replacements: \n</phonon_dictionary>\n<transcript>\n{}\n</transcript>",
-                session_terms.join(", "),
-                transcript.trim()
-            );
+        self.prepare_polish_input_with_terms(transcript, screen_text, &[], session_terms)
+    }
+
+    /// The envelope with both extra screen terms and session terms. The `session_terms` line is
+    /// present only when there are some, so an envelope without them is the same as before;
+    /// with either kind of extra, an empty dictionary still gets an envelope.
+    pub fn prepare_polish_input_with_terms(
+        &self,
+        transcript: &str,
+        screen_text: &str,
+        extra_screen_terms: &[String],
+        session_terms: &[String],
+    ) -> String {
+        if self.entries.is_empty() && extra_screen_terms.is_empty() && session_terms.is_empty() {
+            return transcript.to_string();
         }
         let likely_entries = self.relevant_entries(transcript);
         let normalized_screen = normalize(screen_text);
@@ -234,6 +349,7 @@ impl DictionaryFile {
             .filter(|entry| contains_phrase(&normalized_screen, &normalize(entry.canonical())))
             .map(|entry| entry.canonical())
             .collect::<Vec<_>>();
+        let screen_terms = merge_screen_terms(&screen_terms, extra_screen_terms);
         let phonetic_matches = phonetic_matches
             .iter()
             .map(|(spoken, canonical)| format!("{spoken} => {canonical}"))
@@ -305,6 +421,8 @@ impl DictionaryFile {
 
         let normalized = normalize(transcript);
         let words = normalized.split_whitespace().collect::<Vec<_>>();
+        // The same words as written, for the casing `normalize` drops.
+        let written = written_words(transcript);
         let mut occupied = vec![false; words.len()];
         let mut matches = Vec::new();
         for window_len in (1..=MAX_PHONETIC_WINDOW.min(words.len())).rev() {
@@ -342,6 +460,30 @@ impl DictionaryFile {
                     continue;
                 }
                 if is_ordinary_english(&spoken) {
+                    continue;
+                }
+                // Dropping leading vowels collapses unrelated words (`offloaded` -> `FluidAudio`,
+                // `overdid` -> `Verda`, `iphone` -> `Phonon`). Require leading vowel/consonant
+                // parity between what was heard and the canonical term.
+                if starts_with_vowel(&spoken) != starts_with_vowel(canonical) {
+                    continue;
+                }
+                // Short all-caps acronyms (`MCP`, `SDK`) share 3-consonant skeletons with much
+                // longer lowercase words (`memcopy` -> `MCP`). Only match them on spaced letters
+                // or similarly short tokens, never on a single long word.
+                if window_len == 1
+                    && is_short_acronym(canonical)
+                    && spoken.chars().count() >= canonical.chars().count() + 2
+                {
+                    continue;
+                }
+                // A word the recognizer capitalised inside (`iPhone`, `macOS`)
+                // is a name it spelled on purpose, not a mishearing; the word
+                // list is too old to know it. `iPhone` keys like `Phonon`.
+                if written
+                    .get(start..start + window_len)
+                    .is_some_and(|window| window.iter().any(|word| capitalised_inside(word)))
+                {
                     continue;
                 }
                 // A window longer than the taught form is either the recognizer
@@ -582,6 +724,12 @@ pub struct SettingsFile {
     /// the bar reads it; the engine keeps it on a rewrite.
     #[serde(default = "default_live_text_style")]
     pub live_text_style: String,
+    /// Number pass (`phonon_llm::numpass`): after the refiner, spoken phone numbers, money
+    /// amounts and word dates are written as digits. Off by default until the do-no-harm
+    /// audit passes its frozen bar on the final rule; then the default flips to on.
+    /// Read again when the file changes, so a change applies to the next dictation.
+    #[serde(default)]
+    pub number_pass: bool,
     /// Style preferences the user approved, by app category
     /// (`{"chat": ["lowercase_start"]}`).
     #[serde(default)]
@@ -596,7 +744,7 @@ pub struct SettingsFile {
 impl Default for SettingsFile {
     fn default() -> Self {
         Self {
-            schema_version: DATA_SCHEMA_VERSION,
+            schema_version: SETTINGS_SCHEMA_VERSION,
             streaming: true,
             local_history: true,
             screen_context: true,
@@ -609,6 +757,7 @@ impl Default for SettingsFile {
             stream_refine: None,
             live_text: default_live_text(),
             live_text_style: default_live_text_style(),
+            number_pass: false,
             style_preferences: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
@@ -638,8 +787,7 @@ fn default_shortcut_mode() -> String {
     "right_option".into()
 }
 
-/// Off: the owner found the text a lot to look at mid-dictation (2026-11-05); the capsule's
-/// energy is the default feedback.
+/// On by default.
 fn default_live_text() -> bool {
     true
 }
@@ -687,8 +835,23 @@ impl SettingsFile {
     }
 }
 
+/// `PHONON_DATA_DIR` when set and non-empty (an isolated data root for tests, demos and
+/// a second profile), else `~/Library/Application Support/Phonon`.
 pub fn app_support_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    app_support_dir_from(
+        std::env::var_os("PHONON_DATA_DIR"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn app_support_dir_from(
+    data_dir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    if let Some(dir) = data_dir.filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let home = home.context("HOME is not set")?;
     Ok(PathBuf::from(home)
         .join("Library")
         .join("Application Support")
@@ -963,6 +1126,179 @@ pub fn delete_recording(id: &str) -> Result<()> {
     fs::remove_dir_all(&directory).with_context(|| format!("delete {}", directory.display()))
 }
 
+/// Screen terms as one dictation keeps them: trimmed, empties dropped, the first spelling
+/// of each kept (case-insensitively), at most `MAX_SCREEN_TERMS`.
+pub fn normalize_screen_terms<S: AsRef<str>>(terms: &[S]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for term in terms {
+        let term = term.as_ref().trim();
+        if term.is_empty() || out.iter().any(|seen| seen.eq_ignore_ascii_case(term)) {
+            continue;
+        }
+        if out.len() >= MAX_SCREEN_TERMS {
+            break;
+        }
+        out.push(term.to_string());
+    }
+    out
+}
+
+/// The envelope's `screen_confirmed_terms`: the dictionary's own first, unchanged, then
+/// up to `MAX_SCREEN_TERMS` unfamiliar screen terms it does not already name.
+fn merge_screen_terms(dictionary_terms: &[&str], extras: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = dictionary_terms.iter().map(|t| t.to_string()).collect();
+    for term in normalize_screen_terms(extras) {
+        if !out.iter().any(|seen| seen.eq_ignore_ascii_case(&term)) {
+            out.push(term);
+        }
+    }
+    out
+}
+
+/// Interface words that sit on nearly every screen and name nothing the user said.
+const SCREEN_UI_LABELS: &[&str] = &[
+    "Recent", "Sidebar", "Settings", "Search", "Home", "File", "Edit", "View", "Window", "Help",
+    "New", "Open", "Save", "Close", "Share", "More", "Today", "INFO", "DEBUG", "ERROR", "WARN",
+    "TODO", "FIXME", "NOTE", "TRACE",
+];
+
+/// Two-letter capitals that are ordinary words in a shouted heading, not acronyms.
+const SCREEN_TWO_LETTER_WORDS: &[&str] = &[
+    "AM", "AN", "AS", "AT", "BE", "BY", "DO", "GO", "HE", "IF", "IN", "IS", "IT", "ME", "MY", "NO",
+    "OF", "OK", "ON", "OR", "PM", "SO", "TO", "UP", "US", "WE",
+];
+
+/// Suffixes that make a number a measurement, an ordinal or a time (`100ms`, `1080p`,
+/// `4K`, `2nd`, `9am`), never a name.
+const SCREEN_NUMBER_SUFFIXES: &[&str] = &[
+    "ms", "s", "us", "ns", "sec", "secs", "min", "mins", "h", "hr", "hrs", "d", "w", "wk", "mo",
+    "y", "yr", "yrs", "px", "pt", "em", "rem", "vh", "vw", "dpi", "ppi", "k", "m", "b", "g", "t",
+    "p", "i", "x", "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib", "bit", "bits", "kbps",
+    "mbps", "gbps", "hz", "khz", "mhz", "ghz", "fps", "mm", "cm", "km", "kg", "lb", "lbs", "ft",
+    "mi", "mph", "kph", "v", "mv", "kw", "mah", "wh", "kwh", "st", "nd", "rd", "th", "am", "pm",
+];
+
+/// Unfamiliar terms in `screen_text` worth biasing a dictation toward: CamelCase and
+/// mixed case (`cuBLAS`, `PyTorch`), 2-6 letter acronyms (`CUDA`), letter+digit
+/// identifiers (`H100`), hyphenated or underscored identifiers (`gpt-4o`, `max_tokens`)
+/// and capitalised names mid-sentence (`Infatoshi`). Interface labels, measurements,
+/// ordinals, times, hashes and ordinary English are dropped. Most frequent first, ties
+/// by first appearance; at most `max_terms`.
+pub fn extract_screen_terms(screen_text: &str, max_terms: usize) -> Vec<String> {
+    if max_terms == 0 {
+        return Vec::new();
+    }
+    // (spelling first seen, count, position first seen), by lowercase key
+    let mut found: Vec<(String, usize, usize)> = Vec::new();
+    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut position = 0_usize;
+    for line in screen_text.lines() {
+        let mut sentence_start = true;
+        for chunk in line.split_whitespace() {
+            let ends_sentence = chunk
+                .trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}'])
+                .ends_with(['.', '!', '?', ':']);
+            for token in chunk.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')) {
+                let token = token.trim_matches(['-', '_']);
+                if token.is_empty() {
+                    continue;
+                }
+                if is_screen_term(token, sentence_start) {
+                    match by_key.get(&token.to_lowercase()) {
+                        Some(&slot) => found[slot].1 += 1,
+                        None => {
+                            by_key.insert(token.to_lowercase(), found.len());
+                            found.push((token.to_string(), 1, position));
+                        }
+                    }
+                }
+                sentence_start = false;
+                position += 1;
+            }
+            if ends_sentence {
+                sentence_start = true;
+            }
+        }
+    }
+    found.sort_by_key(|(_, count, first)| (Reverse(*count), *first));
+    found
+        .into_iter()
+        .take(max_terms)
+        .map(|(term, _, _)| term)
+        .collect()
+}
+
+fn is_screen_term(token: &str, sentence_start: bool) -> bool {
+    let length = token.chars().count();
+    if !(2..=64).contains(&length)
+        || !token.chars().any(char::is_alphabetic)
+        || SCREEN_UI_LABELS
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(token))
+        || is_screen_number(token)
+        || is_hex_hash(token)
+    {
+        return false;
+    }
+    let has_digit = token.chars().any(|c| c.is_ascii_digit());
+    if token.contains('_') {
+        return true;
+    }
+    if token.contains('-') {
+        return has_digit
+            || token
+                .split('-')
+                .filter(|part| !part.is_empty())
+                .any(|part| {
+                    capitalised_inside(part)
+                        || (part.chars().count() >= 2 && part.chars().all(char::is_uppercase))
+                        || !is_ordinary_english(part)
+                });
+    }
+    if has_digit {
+        return true;
+    }
+    if capitalised_inside(token) {
+        return true;
+    }
+    if token.chars().all(char::is_uppercase) {
+        return match length {
+            2 => !SCREEN_TWO_LETTER_WORDS.contains(&token),
+            3..=6 => !is_ordinary_english(token),
+            _ => false,
+        };
+    }
+    let mut chars = token.chars();
+    let capitalised = chars.next().is_some_and(char::is_uppercase) && chars.all(char::is_lowercase);
+    capitalised && !sentence_start && length >= 3 && !is_ordinary_english(token)
+}
+
+/// A number with a unit, ordinal or clock suffix (`100ms`, `1080p`, `2nd`, `9am`).
+fn is_screen_number(token: &str) -> bool {
+    if !token.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let suffix = token.trim_start_matches(|c: char| c.is_ascii_digit());
+    suffix.chars().all(char::is_alphabetic)
+        && SCREEN_NUMBER_SUFFIXES
+            .iter()
+            .any(|unit| unit.eq_ignore_ascii_case(suffix))
+}
+
+/// A commit or object hash (`a1b2c3d`, `0xdeadbeef`).
+fn is_hex_hash(token: &str) -> bool {
+    let digits = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"));
+    if let Some(digits) = digits {
+        return !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    token.len() >= 7
+        && token.chars().all(|c| c.is_ascii_hexdigit())
+        && token.chars().any(|c| c.is_ascii_digit())
+        && token.chars().any(|c| c.is_ascii_alphabetic())
+}
+
 fn dictionary_key(entry: &DictionaryEntry) -> (String, Option<String>) {
     (
         entry.phrase.trim().to_lowercase(),
@@ -997,6 +1333,22 @@ pub(crate) fn normalize(value: &str) -> String {
         .join(" ")
 }
 
+/// `normalize`'s words with their case kept, one for one.
+fn written_words(value: &str) -> Vec<String> {
+    value
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A lowercase letter followed later by a capital: `iPhone`, `GitHub`.
+fn capitalised_inside(word: &str) -> bool {
+    word.chars()
+        .skip_while(|character| !character.is_lowercase())
+        .any(char::is_uppercase)
+}
+
 fn contains_phrase(text: &str, phrase: &str) -> bool {
     format!(" {text} ").contains(&format!(" {phrase} "))
 }
@@ -1017,20 +1369,36 @@ pub(crate) fn plausibly_same_word(left: &str, right: &str) -> bool {
 /// Loaded once; an install missing the file falls back to no phonetic guessing,
 /// which is the safe direction — a missed term repair beats a corrupted word.
 fn english_words() -> &'static std::collections::HashSet<String> {
-    static WORDS: std::sync::OnceLock<std::collections::HashSet<String>> =
-        std::sync::OnceLock::new();
-    WORDS.get_or_init(|| {
+    ENGLISH_WORDS.get_or_init(|| {
         let path = crate::paths::project_root().join("assets/english_words.txt");
         fs::read_to_string(path)
-            .map(|text| {
-                text.lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
+            .map(|text| word_set(&text))
             .unwrap_or_default()
     })
+}
+
+static ENGLISH_WORDS: std::sync::OnceLock<std::collections::HashSet<String>> =
+    std::sync::OnceLock::new();
+
+fn word_set(text: &str) -> std::collections::HashSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Supply the word list (`assets/english_words.txt`'s text) from somewhere other than
+/// the project root: the Windows and Linux app carries it inside its executable. Only
+/// the first supply, before any lookup, counts; false when the list was already set.
+/// The macOS app never calls this and reads the file as before.
+pub fn supply_english_words(text: &str) -> bool {
+    let mut supplied = false;
+    ENGLISH_WORDS.get_or_init(|| {
+        supplied = true;
+        word_set(text)
+    });
+    supplied
 }
 
 /// First names from the system's word lists (`/usr/share/dict/propernames`
@@ -1096,13 +1464,39 @@ fn is_real_word(word: &str) -> bool {
 
 fn is_ordinary_english_word(words: &std::collections::HashSet<String>, word: &str) -> bool {
     let word = word.to_lowercase();
+    if is_ordinary_english_stem(words, &word) {
+        return true;
+    }
+    // Common English prefixes omitted from the 1934 word list (`offload`, `offloaded`,
+    // `overdid`, `preloaded`, `autosave`).
+    for prefix in [
+        "counter", "inter", "super", "multi", "under", "cross", "over", "auto", "anti", "semi",
+        "down", "back", "fore", "self", "off", "out", "pre", "non", "sub", "mis", "dis", "mid",
+    ] {
+        if let Some(rest) = word.strip_prefix(prefix) {
+            if rest.len() >= 3 && is_ordinary_english_stem(words, rest) {
+                return true;
+            }
+        }
+    }
+    for prefix in ["un", "re", "de", "up", "co"] {
+        if let Some(rest) = word.strip_prefix(prefix) {
+            if rest.len() >= 4 && is_ordinary_english_stem(words, rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_ordinary_english_stem(words: &std::collections::HashSet<String>, word: &str) -> bool {
     if word.chars().count() <= 2 {
         // The list leaves out `a`, `i`, `at` and their kin, which would
         // otherwise read as exotic and license a guess. A token this short
         // carries too little sound to overrule what the recognizer heard.
         return true;
     }
-    if words.contains(&word) {
+    if words.contains(word) {
         return true;
     }
     for suffix in ["s", "es", "ed", "d", "ing", "ly", "er", "ers", "est"] {
@@ -1132,6 +1526,24 @@ fn is_ordinary_english_word(words: &std::collections::HashSet<String>, word: &st
         }
     }
     false
+}
+
+pub(crate) fn starts_with_vowel(value: &str) -> bool {
+    value
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .is_some_and(|character| {
+            matches!(character.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u')
+        })
+}
+
+fn is_short_acronym(value: &str) -> bool {
+    let trimmed = value.trim();
+    let len = trimmed.chars().count();
+    (2..=4).contains(&len)
+        && trimmed
+            .chars()
+            .all(|character| character.is_ascii_uppercase())
 }
 
 /// Whether two canonical spellings are the same term written differently, which
@@ -1332,9 +1744,185 @@ mod local_refiner_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_transcript_payload, safe_polish_output, DictionaryEntry, DictionaryFile,
+        app_support_dir_from, extract_screen_terms, extract_transcript_payload,
+        normalize_screen_terms, safe_polish_output, AsrTermEntry, DictionaryEntry, DictionaryFile,
         SettingsFile,
     };
+
+    #[test]
+    fn phonon_data_dir_overrides_the_application_support_folder() {
+        assert_eq!(
+            app_support_dir_from(Some("/tmp/phonon-iso".into()), Some("/Users/x".into())).unwrap(),
+            std::path::PathBuf::from("/tmp/phonon-iso")
+        );
+        assert_eq!(
+            app_support_dir_from(Some("".into()), Some("/Users/x".into())).unwrap(),
+            std::path::PathBuf::from("/Users/x/Library/Application Support/Phonon")
+        );
+        assert_eq!(
+            app_support_dir_from(None, Some("/Users/x".into())).unwrap(),
+            std::path::PathBuf::from("/Users/x/Library/Application Support/Phonon")
+        );
+        assert!(app_support_dir_from(None, None).is_err());
+    }
+
+    #[test]
+    fn asr_term_entries_carry_spoken_forms_and_replaced_phrases() {
+        let mut phonon = entry("Phonon", None);
+        phonon.spoken_forms = vec!["phone on".into(), "Phonon".into(), "PHONE ON".into()];
+        let dictionary = DictionaryFile {
+            entries: vec![
+                phonon,
+                entry("koo bloss", Some("cuBLAS")),
+                entry("cue blas", Some("cuBLAS")),
+                entry("table", None),
+                entry("cublas", Some("cuBLAS")),
+            ],
+            ..Default::default()
+        };
+        let entries = dictionary.asr_term_entries();
+        assert_eq!(
+            entries,
+            vec![
+                AsrTermEntry {
+                    term: "Phonon".into(),
+                    spoken_forms: vec!["phone on".into()],
+                },
+                AsrTermEntry {
+                    term: "cuBLAS".into(),
+                    spoken_forms: vec!["koo bloss".into(), "cue blas".into()],
+                },
+            ]
+        );
+        let terms: Vec<String> = entries.iter().map(|e| e.term.clone()).collect();
+        assert_eq!(terms, dictionary.asr_terms());
+        let wire = serde_json::to_value(&entries).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!([
+                {"term":"Phonon","spoken_forms":["phone on"]},
+                {"term":"cuBLAS","spoken_forms":["koo bloss","cue blas"]}
+            ])
+        );
+        let bare = serde_json::to_value(AsrTermEntry {
+            term: "CUDA".into(),
+            spoken_forms: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(bare, serde_json::json!({"term":"CUDA"}));
+    }
+
+    #[test]
+    fn screen_terms_keep_identifiers_and_names_and_drop_noise() {
+        let screen = "File Edit View Window Help\n\
+            Recent Settings Search\n\
+            INFO loaded cuBLAS in 100ms at 1080p on the H100, commit a1b2c3d4e5\n\
+            The PyTorch build uses CUDA and max_tokens with gpt-4o on the 2nd try at 9am.\n\
+            Ask Infatoshi about cuBLAS. Today the well-known GPU is fine.\n\
+            TODO: OK THE IT";
+        let terms = extract_screen_terms(screen, 24);
+        for kept in [
+            "cuBLAS",
+            "H100",
+            "PyTorch",
+            "CUDA",
+            "max_tokens",
+            "gpt-4o",
+            "Infatoshi",
+            "GPU",
+        ] {
+            assert!(
+                terms.contains(&kept.to_string()),
+                "{kept} missing: {terms:?}"
+            );
+        }
+        for dropped in [
+            "File",
+            "Edit",
+            "Recent",
+            "Settings",
+            "INFO",
+            "100ms",
+            "1080p",
+            "a1b2c3d4e5",
+            "2nd",
+            "9am",
+            "Today",
+            "The",
+            "Ask",
+            "well-known",
+            "TODO",
+            "OK",
+            "THE",
+            "IT",
+            "loaded",
+        ] {
+            assert!(
+                !terms.contains(&dropped.to_string()),
+                "{dropped} kept: {terms:?}"
+            );
+        }
+        // most frequent first, then first appearance
+        assert_eq!(terms[0], "cuBLAS");
+        assert_eq!(terms[1], "H100");
+        assert_eq!(extract_screen_terms(screen, 2), vec!["cuBLAS", "H100"]);
+        assert!(extract_screen_terms(screen, 0).is_empty());
+        assert!(extract_screen_terms("", 10).is_empty());
+    }
+
+    #[test]
+    fn screen_terms_are_normalized_and_capped() {
+        let many: Vec<String> = (0..40).map(|i| format!("Term{i}")).collect();
+        assert_eq!(normalize_screen_terms(&many).len(), 24);
+        assert_eq!(
+            normalize_screen_terms(&[" cuBLAS ", "CUBLAS", "", "H100"]),
+            vec!["cuBLAS", "H100"]
+        );
+    }
+
+    #[test]
+    fn unfamiliar_screen_terms_reach_the_envelope_even_without_a_dictionary() {
+        let empty = DictionaryFile::default();
+        assert_eq!(
+            empty.prepare_polish_input_with_screen_terms("use koo bloss", "cuBLAS docs", &[]),
+            "use koo bloss"
+        );
+        let input = empty.prepare_polish_input_with_screen_terms(
+            "use koo bloss on the H one hundred",
+            "cuBLAS docs H100",
+            &["cuBLAS".into(), "H100".into(), "cublas".into()],
+        );
+        assert!(input.starts_with("<phonon_dictionary>\n"), "{input}");
+        assert!(
+            input.contains("screen_confirmed_terms: cuBLAS, H100\n"),
+            "{input}"
+        );
+        assert!(input.contains("<transcript>\nuse koo bloss on the H one hundred\n</transcript>"));
+
+        let dictionary = DictionaryFile {
+            entries: vec![entry("cuBLAS", None)],
+            ..Default::default()
+        };
+        let plain = dictionary
+            .prepare_polish_input_with_context("Use Kubloss here", "CUDA Toolkit cuBLAS docs");
+        assert_eq!(
+            plain,
+            dictionary.prepare_polish_input_with_screen_terms(
+                "Use Kubloss here",
+                "CUDA Toolkit cuBLAS docs",
+                &[]
+            )
+        );
+        let merged = dictionary.prepare_polish_input_with_screen_terms(
+            "Use Kubloss here",
+            "CUDA Toolkit cuBLAS docs",
+            &["CUBLAS".into(), "Toolkit".into(), "CUDA".into()],
+        );
+        assert!(
+            merged.contains("screen_confirmed_terms: cuBLAS, Toolkit, CUDA\n"),
+            "{merged}"
+        );
+    }
 
     fn entry(phrase: &str, replacement: Option<&str>) -> DictionaryEntry {
         DictionaryEntry {
@@ -1344,6 +1932,60 @@ mod tests {
             source: "test".into(),
             starred: false,
             usage_count: 0,
+        }
+    }
+
+    /// The phones' dictionary ports (Android Dictionary.kt, iPhone Dictionary.swift) are checked
+    /// against `dictionary_cases.json`; this keeps its Rust-made fields equal to what this file
+    /// does. PHONON_WRITE_DICTIONARY_CASES=1 rewrites them instead of comparing.
+    #[test]
+    fn dictionary_cases_match() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dictionary_cases.json");
+        let mut cases: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let write = std::env::var("PHONON_WRITE_DICTIONARY_CASES").as_deref() == Ok("1");
+        let dictionary_of = |case: &serde_json::Value| DictionaryFile {
+            entries: serde_json::from_value(case["entries"].clone()).unwrap(),
+            ..Default::default()
+        };
+        let mut checked = 0;
+        for case in cases["envelope"].as_array_mut().unwrap() {
+            let dictionary = dictionary_of(case);
+            let envelope = dictionary.prepare_polish_input(case["transcript"].as_str().unwrap());
+            if write {
+                case["envelope"] = serde_json::Value::String(envelope);
+            } else {
+                assert_eq!(
+                    case["envelope"].as_str(),
+                    Some(envelope.as_str()),
+                    "{}",
+                    case["id"]
+                );
+            }
+            checked += 1;
+        }
+        for case in cases["exact"].as_array_mut().unwrap() {
+            let dictionary = dictionary_of(case);
+            let text = dictionary
+                .apply_exact_replacements(case["text"].as_str().unwrap())
+                .text;
+            if write {
+                case["expected"] = serde_json::Value::String(text);
+            } else {
+                assert_eq!(
+                    case["expected"].as_str(),
+                    Some(text.as_str()),
+                    "{}",
+                    case["id"]
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 20, "only {checked} cases");
+        if write {
+            let text = serde_json::to_string_pretty(&cases).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
         }
     }
 
@@ -1370,6 +2012,26 @@ mod tests {
             "multi-word term was not reachable: {prepared}"
         );
         assert!(prepared.contains("ask Claude Code to look at it"));
+    }
+
+    #[test]
+    fn phonetic_matching_leaves_a_word_capitalised_inside_alone() {
+        // `iphone` and `Phonon` share the key `phn`, and the 1934 word list has
+        // no `iPhone`: the owner's iPhone became Phonon in 13 dictations.
+        let mut phonon = entry("Phonon", None);
+        phonon.spoken_forms = vec!["phone on".into()];
+        let dictionary = DictionaryFile {
+            entries: vec![phonon],
+            ..Default::default()
+        };
+        let prepared = dictionary.prepare_polish_input("I left my iPhone on the desk");
+        assert!(
+            prepared.contains("I left my iPhone on the desk") && !prepared.contains("=> Phonon"),
+            "iPhone was rewritten: {prepared}"
+        );
+        // The recognizer's lowercase mishearing of the term is still repaired.
+        let prepared = dictionary.prepare_polish_input("open the phonnon settings");
+        assert!(prepared.contains("open the Phonon settings"), "{prepared}");
     }
 
     #[test]
@@ -1503,6 +2165,27 @@ mod tests {
     }
 
     #[test]
+    fn default_settings_match_portable_defaults_without_hardware_state() {
+        let settings = SettingsFile::default();
+        assert_eq!(settings.schema_version, super::SETTINGS_SCHEMA_VERSION);
+        assert!(settings.streaming);
+        assert!(settings.local_history);
+        assert!(settings.screen_context);
+        assert!(settings.microphone_priority.is_empty());
+        assert!(settings.instant_mic);
+        assert_eq!(settings.shortcut_mode, "right_option");
+        assert!(settings.competitor_quit_muted.is_empty());
+        assert!(!settings.profile_prefix);
+        assert!(settings.edit_learning);
+        assert_eq!(settings.stream_refine, None);
+        assert!(settings.live_text);
+        assert_eq!(settings.live_text_style, "fade");
+        assert!(!settings.number_pass);
+        assert!(settings.style_preferences.is_empty());
+        assert!(settings.extra.is_empty());
+    }
+
+    #[test]
     fn older_settings_gain_native_app_defaults() {
         let settings: SettingsFile = serde_json::from_str(
             r#"{"schema_version":1,"streaming":true,"local_history":true,"screen_context":true,"microphone_priority":["USB Microphone"]}"#,
@@ -1567,6 +2250,11 @@ mod tests {
         )
         .unwrap();
         assert!(settings.edit_learning);
+        assert!(!settings.number_pass); // absent: off until the audit passes
+        let on: SettingsFile =
+            serde_json::from_str(r#"{"schema_version":2,"number_pass":true}"#).unwrap();
+        assert!(on.number_pass);
+        assert!(on.extra.is_empty(), "a typed field, not an unknown key");
         assert_eq!(settings.stream_refine, None); // absent: the engine decides by memory
         let json = serde_json::to_string(&settings).unwrap();
         assert!(!json.contains("stream_refine")); // and a rewrite does not pin it
@@ -1720,5 +2408,49 @@ mod tests {
         assert!(input.contains(
             "<transcript>\nDo you know the difference between cuBLAS and cuDNN?\n</transcript>"
         ));
+    }
+
+    #[test]
+    fn phonetic_matching_protects_prefixed_english_leading_vowels_and_acronyms() {
+        let dictionary = DictionaryFile {
+            entries: vec![
+                entry("FluidAudio", None),
+                entry("Verda", None),
+                entry("MCP", None),
+                entry("Phonon", None),
+            ],
+            ..Default::default()
+        };
+        let transcript =
+            "I offloaded the job, overdid the memcopy, and checked my iphone after offload.";
+        let prepared = dictionary.prepare_polish_input(transcript);
+        assert!(
+            prepared.contains(transcript),
+            "ordinary or unrelated words were corrupted: {prepared}"
+        );
+        assert!(!prepared.contains("=> FluidAudio"), "{prepared}");
+        assert!(!prepared.contains("=> Verda"), "{prepared}");
+        assert!(!prepared.contains("=> MCP"), "{prepared}");
+        assert!(!prepared.contains("=> Phonon"), "{prepared}");
+    }
+
+    #[test]
+    fn asr_term_entries_prioritize_starred_and_usage_count() {
+        let mut starred = entry("ZetaTerm", None);
+        starred.starred = true;
+        let mut popular = entry("Tetra", None);
+        popular.usage_count = 76;
+        let plain = entry("AlphaTerm", None);
+        let dictionary = DictionaryFile {
+            entries: vec![plain, popular, starred],
+            ..Default::default()
+        };
+        let terms = dictionary.asr_terms();
+        assert_eq!(terms, vec!["ZetaTerm", "Tetra", "AlphaTerm"]);
+        let entries = dictionary.asr_term_entries();
+        assert_eq!(
+            entries.iter().map(|e| e.term.as_str()).collect::<Vec<_>>(),
+            vec!["ZetaTerm", "Tetra", "AlphaTerm"]
+        );
     }
 }

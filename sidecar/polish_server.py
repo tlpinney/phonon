@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# The engine runs this with `uv run --frozen --script`: these dependencies resolve only from
+# polish_server.py.lock next to this file, every wheel sha256-checked (`uv lock --script` to
+# update; tests/test_sidecar_locks.py checks the lock matches this block and the engine's pin).
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["mlx-lm==0.31.3"]
+# ///
 """JSONL correction sidecar: load the pinned MLX correction model, polish transcripts.
 
 Speaks the same line protocol the engine already used for the correction stage:
@@ -34,6 +41,16 @@ import sys
 import time
 import traceback
 from difflib import SequenceMatcher
+from typing import NamedTuple
+
+# The sidecar's own modules live inside the signed app bundle; a __pycache__
+# written next to them invalidates the bundle's code signature.
+sys.dont_write_bytecode = True
+
+try:  # run as sidecar/polish_server.py (sidecar dir on sys.path) or imported as a package
+    from refiner_prompt import INSTRUCTION, VOCAB_PREFIX, system_prompt, user_turn
+except ImportError:
+    from .refiner_prompt import INSTRUCTION, VOCAB_PREFIX, system_prompt, user_turn
 
 # Gemma 4 opens a thought channel by default even when the template omits
 # `<|think|>`. Prefilling a closed thought channel puts the model straight into
@@ -51,8 +68,13 @@ OUTPUT_TOKEN_FLOOR = 48
 # would pass it is refined in parts (StreamSession freezes the older sentences), on either
 # backend, so the text does not depend on which one serves it.
 STREAM_CONTEXT_TOKENS = 2048
+# The native engine's hard stop: its llama.cpp path serves requests past CTX up to 2 * CTX (pe.mm).
+ENGINE_CONTEXT_TOKENS = 2 * STREAM_CONTEXT_TOKENS
+# A one-shot request that stops at a cap is refined again in halves down to this many words,
+# below which the part's spoken text is used instead.
+SPLIT_MIN_WORDS = 16
 TRANSCRIPT_PATTERN = re.compile(r"<transcript>(.*?)</transcript>", re.DOTALL)
-LEAKED_MARKER_PATTERN = re.compile(r"<\|?/?(?:channel|turn|think)\|?>?")
+LEAKED_MARKER_PATTERN = re.compile(r"<\|?/?(?:channel|turn|think)\|?>?|<unk>")
 
 # The speaker profile (SPEC, "User vocabulary onboarding", step 5). Both files
 # are optional; when present they are appended to the system prompt once, at
@@ -74,18 +96,22 @@ PROFILE_LEAD_IN = (
 # the user message) and the suffix after it. Never appears in real input.
 PROMPT_SPLIT_SENTINEL = "\x00PHONON_USER_TURN\x00"
 
-# A model directory holding this file is a trained refiner (ml/, phonon-bench
-# format) rather than an instruction-following polisher: it gets the exact
-# system prompt and vocabulary line it was trained on, the bare transcript as
-# the user turn, and the word-count guard. Byte-identical to
-# ml/research/bench_v0 prompts.py; a different wording is a different model.
+# A model directory holding this file is a trained refiner (phonon-research
+# ml/, phonon-bench format) rather than an instruction-following polisher: it
+# gets the exact system prompt and vocabulary line it was trained on, the bare
+# transcript as the user turn, and the word-count guard. The prompt's wording,
+# line order and the join rule live in refiner_prompt.py (checked against the
+# training-side builders' output in fixtures/refiner_prompt_cases.json); a
+# different wording is a different model.
 REFINER_MARKER_FILE = "phonon_refiner.json"
-REFINER_SYSTEM_PROMPT = (
-    "Rewrite the raw dictation transcript into the exact text the speaker intended. "
-    "Fix recognition errors and technical terms, keep the speaker's wording and casing style, "
-    "do not add or drop content."
-)
-REFINER_VOCAB_PREFIX = "Vocabulary the speaker may use: "
+REFINER_SYSTEM_PROMPT = INSTRUCTION
+REFINER_VOCAB_PREFIX = VOCAB_PREFIX
+# A refiner trained with the On-screen and Before-cursor lines lists them in its
+# marker: "context_lines": ["on_screen", "before_cursor"]. Only then does a
+# request's screen text (context.screen_text) and text before the cursor
+# (context.textbox.before_text) reach the prompt; a refiner without the key
+# gets the prompt it always had.
+CONTEXT_LINES = ("on_screen", "before_cursor")
 # Dictionary lines that become vocabulary, most confident first. Term lines are
 # comma-separated; pair lines are `spoken => canonical` joined by `;` and
 # contribute the canonical side.
@@ -100,7 +126,7 @@ REFINER_VOCAB_LINES = (
 DICTIONARY_PATTERN = re.compile(
     r"<phonon_dictionary>(.*?)</phonon_dictionary>", re.DOTALL
 )
-# Word-count guard and output cap (ml/AGENTS.md: on for every reported number).
+# Word-count guard and output cap (phonon-research ml/AGENTS.md: on for every reported number).
 GUARD_TOK_MULT = 1.5
 GUARD_TOK_ADD = 32
 GUARD_MAX_RATIO = 2.0
@@ -112,9 +138,11 @@ GUARD_MIN_WORDS = 8
 # fixed instructions and the vocabulary line, as in training. A refiner without
 # the key gets no mode line (its prompt is unchanged). The marker may override
 # this category -> mode table with "writing_modes_by_app_category".
+# MLX's cache of freed buffers (issue #27); see main().
+POLISH_MLX_CACHE_LIMIT = 1 << 30
 WRITING_MODE_BY_CATEGORY = {
     "chat": "casual",  # personal chat: Discord, iMessage, WhatsApp
-    "work_chat": "formal",  # Slack, Teams, Google Chat
+    "work_chat": "casual",  # Slack, Teams, Google Chat: a chat message at work is still one
     "email": "formal",
     "ai_prompt": "prompt",
     "code": "prompt",  # terminals and editors: mostly prompts to a coding agent
@@ -133,6 +161,12 @@ REFINER_ENGINE_FILE = "phonon_engine.json"
 # the engine's own prime check (`llm_prime_passed`): no collapse, no runaway,
 # and at least half of the words kept (a refiner may rewrite "fluid voice").
 ENGINE_PROBE_TEXT = "hello fluid voice startup prime"
+# A native engine that has not said it is ready within this long (it maps a
+# GGUF of about 1 GB and builds its Metal pipelines; a cold disk at 50 MB/s
+# reads that GGUF in about 20 s), or has not answered the probe within
+# ENGINE_PROBE_TIMEOUT_S, counts as hung: it is killed and MLX takes over.
+ENGINE_READY_TIMEOUT_S = 120.0
+ENGINE_PROBE_TIMEOUT_S = 60.0
 
 
 # The engine's JSON-lines channel. isolate_protocol() moves it off fds 0 and 1,
@@ -268,13 +302,71 @@ def restore_terms(spoken: str, output: str, vocab: list[str]) -> str:
     return "".join(out) + output[last:]
 
 
-def refiner_system_prompt(vocab: list[str], mode_line: str = "") -> str:
-    system = REFINER_SYSTEM_PROMPT
-    if mode_line:
-        system += "\n" + mode_line
-    if not vocab:
-        return system
-    return system + "\n" + REFINER_VOCAB_PREFIX + ", ".join(vocab)
+def refiner_system_prompt(
+    vocab: list[str],
+    mode_line: str = "",
+    screen: str | None = None,
+    before: str | None = None,
+) -> str:
+    return system_prompt(vocab, mode_line, screen, before)
+
+
+class RequestLines(NamedTuple):
+    """What a request adds to the refiner's fixed instructions: the writing mode and its line,
+    and (for a refiner trained with context lines) the screen text and the text before the
+    cursor as the engine sent them. `spoken` is the request's whole transcript: a part of a long
+    dictation that does not start it gets no Before-cursor line (that text is not before it).
+    Indexes 0 and 1 are the (mode, line) pair writing_mode returns."""
+
+    mode: str | None = None
+    line: str = ""
+    screen: str = ""
+    before: str = ""
+    spoken: str = ""
+
+    def for_part(self, part: str) -> RequestLines:
+        if not self.before:
+            return self
+        words, spoken = part.split(), self.spoken.split()
+        if words == spoken[: len(words)]:
+            return self
+        return self._replace(before="")
+
+
+def read_context_lines(model_dir: str) -> frozenset[str]:
+    """The context lines the refiner was trained with (marker "context_lines")."""
+    try:
+        with open(os.path.join(model_dir, REFINER_MARKER_FILE)) as handle:
+            marker = json.load(handle)
+    except (OSError, ValueError):
+        return frozenset()
+    names = marker.get("context_lines") if isinstance(marker, dict) else None
+    if not isinstance(names, list):
+        return frozenset()
+    return frozenset(n for n in names if n in CONTEXT_LINES)
+
+
+def request_lines(
+    lines: dict[str, str],
+    table: dict[str, str],
+    context,
+    context_lines: frozenset[str] = frozenset(),
+    text: str = "",
+) -> RequestLines:
+    """writing_mode's (mode, line), plus the context lines this refiner reads from `context`:
+    `screen_text` (the engine's screen text) and `textbox.before_text`."""
+    mode, line = writing_mode(lines, table, context)
+    context = context if isinstance(context, dict) else {}
+    screen = context.get("screen_text") if "on_screen" in context_lines else None
+    textbox = context.get("textbox") if "before_cursor" in context_lines else None
+    before = textbox.get("before_text") if isinstance(textbox, dict) else None
+    return RequestLines(
+        mode,
+        line,
+        screen if isinstance(screen, str) else "",
+        before if isinstance(before, str) else "",
+        transcript_payload(text),
+    )
 
 
 def read_writing_modes(model_dir: str) -> tuple[dict[str, str], dict[str, str]]:
@@ -362,6 +454,25 @@ def refiner_token_budget(input_tokens: int) -> int:
     )
 
 
+def stopped_at_cap(
+    generated: int, max_tokens: int, prompt_tokens: int = 0, context: int | None = None
+) -> bool:
+    """Generation ended at the output budget or the context instead of an end token. The
+    engines drop the end token, so an answer that ended on one is shorter than either limit.
+    A capped answer lost its tail, and the 0.4x length guard misses most such cuts (a 1,829
+    word transcript came back as 1,451 words on 2026-11-08)."""
+    if generated >= max_tokens:
+        return True
+    return context is not None and prompt_tokens + generated >= context
+
+
+def split_point(words: list[str]) -> int:
+    """Where to halve a part: the sentence end nearest the middle, else the middle."""
+    mid = len(words) // 2
+    ends = [i + 1 for i in range(len(words) - 1) if words[i][-1:] in ".?!"]
+    return min(ends, key=lambda e: abs(e - mid)) if ends else mid
+
+
 def guard_output(spoken: str, output: str) -> tuple[str, bool]:
     """The spoken text instead of a runaway or a collapsed output."""
     spoken_words = len(spoken.split())
@@ -421,6 +532,27 @@ def engine_probe_passed(output: str) -> bool:
     return len(spoken) - 1 <= len(words) <= len(spoken) + 2 and 2 * kept >= len(spoken)
 
 
+def _is_mlx_weight_file(name: str) -> bool:
+    return name == "model.safetensors.index.json" or name.endswith(".safetensors")
+
+
+def engine_only_files(
+    model: str, revision: str, pins: dict | None = None
+) -> list[str] | None:
+    """Pinned files needed to run the native engine and its tokenizer, omitting MLX
+    safetensors weights when the repository carries a native engine config. Returns
+    None when the full snapshot must be fetched up front."""
+    try:
+        from model_pins import expected_files
+    except ImportError:
+        from sidecar.model_pins import expected_files
+
+    expected = expected_files(model, revision, pins)
+    if REFINER_ENGINE_FILE not in expected:
+        return None
+    return [name for name in sorted(expected) if not _is_mlx_weight_file(name)]
+
+
 def has_mlx_weights(model_dir: str) -> bool:
     """config.json plus every safetensors shard the index names (or one file)."""
     if not os.path.isfile(os.path.join(model_dir, "config.json")):
@@ -441,7 +573,7 @@ def has_mlx_weights(model_dir: str) -> bool:
     )
 
 
-def snapshot_is_complete(model_dir: str) -> bool:
+def snapshot_is_complete(model_dir: str, only: list[str] | None = None) -> bool:
     """Every file this directory needs is on disk. An interrupted first download
     leaves a snapshot with some files missing; that one is downloaded again."""
     config = None
@@ -455,6 +587,8 @@ def snapshot_is_complete(model_dir: str) -> bool:
                 os.path.join(model_dir, config[key])
             ):
                 return False
+    if only is not None:
+        return all(os.path.isfile(os.path.join(model_dir, name)) for name in only)
     return has_mlx_weights(model_dir)
 
 
@@ -473,23 +607,53 @@ def _gigabytes(size: int) -> str:
     return f"{size / 1e9:.1f} GB"
 
 
-def resolve_model_dir(model: str, revision: str) -> str:
-    """A local directory as it is; otherwise the pinned snapshot, from the cache
-    when it is complete (no network at all), else downloaded with progress."""
+def resolve_model_dir(
+    model: str, revision: str, *, engine_only: bool = False
+) -> str:
+    """A local directory as it is; otherwise the pinned snapshot (model_pins.json),
+    from the cache when it is complete (no network at all), else downloaded with
+    progress, and sha256-checked before it is used.
+
+    With `engine_only`, repositories carrying `phonon_engine.json` fetch only the
+    native engine and tokenizer files (omitting MLX safetensors weights) so first
+    launch skips ~1.13 GB; a failing engine calls this again with `engine_only=False`
+    to fetch and hash-check the MLX weights lazily."""
     if os.path.isdir(model):
         return model
-    from huggingface_hub import snapshot_download
-
     try:
-        cached = snapshot_download(model, revision=revision, local_files_only=True)
-        if snapshot_is_complete(cached):
-            return cached
-    except Exception:  # noqa: BLE001, S110 - not cached yet
-        pass
-    return download_with_progress(model, revision)
+        from model_pins import verified_snapshot
+    except ImportError:
+        from sidecar.model_pins import verified_snapshot
+
+    only = engine_only_files(model, revision) if engine_only else None
+    local_kwargs = {"allow_patterns": only} if only is not None else {}
+
+    def cached_or_download() -> str:
+        from huggingface_hub import snapshot_download
+
+        try:
+            cached = snapshot_download(
+                model, revision=revision, local_files_only=True, **local_kwargs
+            )
+            if snapshot_is_complete(cached, only=only):
+                return cached
+        except Exception:  # noqa: BLE001, S110 - not cached yet
+            pass
+        return download_with_progress(model, revision, allow_patterns=only)
+
+    return verified_snapshot(
+        model,
+        revision,
+        cached_or_download,
+        label="correction model",
+        refetch=lambda: download_with_progress(model, revision, allow_patterns=only),
+        only=only,
+    )
 
 
-def download_with_progress(model: str, revision: str) -> str:
+def download_with_progress(
+    model: str, revision: str, allow_patterns: list[str] | None = None
+) -> str:
     """snapshot_download, reporting bytes on disk once a second. Progress is the
     growth of the repository's blob directory in the Hugging Face cache, so it
     counts only bytes that actually arrived."""
@@ -502,10 +666,22 @@ def download_with_progress(model: str, revision: str) -> str:
     # HTTPS writes the blob as bytes arrive (and was faster in a 135 MB test).
     os.environ["HF_HUB_DISABLE_XET"] = "1"
     constants.HF_HUB_DISABLE_XET = True
+    snap_dir = os.path.join(
+        constants.HF_HUB_CACHE,
+        "models--" + model.replace("/", "--"),
+        "snapshots",
+        revision,
+    )
+    allowed = set(allow_patterns) if allow_patterns is not None else None
     total = 0
     try:
         info = HfApi().model_info(model, revision=revision, files_metadata=True)
-        total = sum(sibling.size or 0 for sibling in info.siblings or [])
+        total = sum(
+            sibling.size or 0
+            for sibling in info.siblings or []
+            if (allowed is None or sibling.rfilename in allowed)
+            and not os.path.isfile(os.path.join(snap_dir, sibling.rfilename))
+        )
     except Exception:  # noqa: BLE001, S110 - progress without a total is still progress
         pass
     blobs = os.path.join(
@@ -534,7 +710,10 @@ def download_with_progress(model: str, revision: str) -> str:
     reporter = threading.Thread(target=report, daemon=True)
     reporter.start()
     try:
-        return snapshot_download(model, revision=revision)
+        kwargs = (
+            {"allow_patterns": allow_patterns} if allow_patterns is not None else {}
+        )
+        return snapshot_download(model, revision=revision, **kwargs)
     finally:
         stop.set()
         reporter.join(timeout=2)
@@ -574,6 +753,7 @@ class RefinerEngine:
         config: dict,
         command: list[str] | None = None,
         env: dict | None = None,
+        ready_timeout: float = ENGINE_READY_TIMEOUT_S,
     ):
         import subprocess
 
@@ -590,7 +770,7 @@ class RefinerEngine:
             bufsize=1,
             env=env,
         )
-        ready = self._reply()
+        ready = self._reply(ready_timeout)
         if not ready.get("ready"):
             raise RuntimeError(f"refiner engine did not start: {ready}")
         self.init_seconds = float(ready.get("init_s", 0.0))
@@ -602,22 +782,45 @@ class RefinerEngine:
         except Exception:  # noqa: BLE001, S110 - already gone
             pass
 
-    def _reply(self) -> dict:
-        line = self.process.stdout.readline()
+    def _reply(self, timeout: float | None = None) -> dict:
+        """The next reply line; with `timeout`, an engine silent for that long
+        is killed and this raises (the caller falls back to MLX)."""
+        if timeout is None:
+            line = self.process.stdout.readline()
+        else:
+            import threading
+
+            lines: list[str] = []
+            reader = threading.Thread(
+                target=lambda: lines.append(self.process.stdout.readline()),
+                daemon=True,
+            )
+            reader.start()
+            reader.join(timeout)
+            if reader.is_alive():
+                # killing the engine closes its stdout, which ends the reader
+                self.close()
+                reader.join(5)
+                raise RuntimeError(
+                    f"refiner engine did not answer within {timeout:g} s"
+                )
+            line = lines[0] if lines else ""
         if not line:
             raise RuntimeError(f"refiner engine exited (code {self.process.poll()})")
         return json.loads(line)
 
-    def call(self, request: dict) -> dict:
+    def call(self, request: dict, timeout: float | None = None) -> dict:
         self.process.stdin.write(json.dumps(request) + "\n")
         self.process.stdin.flush()
-        return self._reply()
+        return self._reply(timeout)
 
     def set_prefix(self, text: str) -> int:
         return int(self.call({"prefix": text})["prefix_tokens"])
 
-    def generate(self, prompt: str, max_tokens: int) -> dict:
-        return self.call({"max_tokens": max_tokens, "prompt": prompt})
+    def generate(
+        self, prompt: str, max_tokens: int, timeout: float | None = None
+    ) -> dict:
+        return self.call({"max_tokens": max_tokens, "prompt": prompt}, timeout)
 
 
 def register_vendored_models() -> None:
@@ -813,16 +1016,34 @@ def main() -> None:
         emit({"ok": False, "error": f"correction runtime import failed: {error}"})
         return
 
+    # Issue #27 (fix from outside PR #33): MLX keeps freed GPU buffers in a cache
+    # it only reuses for a request of nearly the same size, and its default limit
+    # is effectively unbounded, so dictations of varying length grew this process
+    # by about 1 GB each. The limit caps idle buffers only, not what a request
+    # needs; asr_server.py sets the same one.
+    mx.set_cache_limit(POLISH_MLX_CACHE_LIMIT)
+
     print(f"model: {args.model}@{args.revision[:7]}", file=sys.stderr)
     try:
         # A local directory (developer model comparisons, the user's own
         # refiner) is used as it is.
-        local_dir = resolve_model_dir(args.model, args.revision)
+        local_dir = resolve_model_dir(
+            args.model, args.revision, engine_only=bool(args.engine_binary)
+        )
     except Exception as error:  # noqa: BLE001
         emit({"ok": False, "error": f"correction model download failed: {error}"})
         return
+    if not os.path.isdir(args.model):
+        # The pinned version is on disk: note it as Phonon's, and drop older versions of this
+        # model that Phonon fetched (cache_gc's manifest) from the cache.
+        try:
+            from cache_gc import prune_in_background
+        except ImportError:
+            from sidecar.cache_gc import prune_in_background
+        prune_in_background(args.model, args.revision, "correction model")
     refiner = os.path.isfile(os.path.join(local_dir, REFINER_MARKER_FILE))
     mode_lines, mode_table = read_writing_modes(local_dir) if refiner else ({}, {})
+    context_lines = read_context_lines(local_dir) if refiner else frozenset()
     engine_config = read_engine_config(local_dir) if refiner else None
     engine_spec = (
         engine_command(
@@ -862,6 +1083,7 @@ def main() -> None:
                 refiner_token_budget(
                     len(tokenizer.encode(ENGINE_PROBE_TEXT, add_special_tokens=False))
                 ),
+                timeout=ENGINE_PROBE_TIMEOUT_S,
             )
             if not probe.get("ok") or not engine_probe_passed(probe.get("text", "")):
                 raise RuntimeError(f"probe request failed: {probe}")
@@ -870,10 +1092,44 @@ def main() -> None:
             if engine is not None:
                 engine.close()
                 engine = None
-            if not has_mlx_weights(local_dir):
+            if not has_mlx_weights(local_dir) and os.path.isdir(args.model):
                 emit({"ok": False, "error": f"refiner engine start failed: {error}"})
                 return
             engine_fallback = str(error)
+    if engine_config is not None and engine_spec is None and engine_fallback is None:
+        engine_fallback = "no engine binary"
+    if engine is None:
+        if not has_mlx_weights(local_dir) and not os.path.isdir(args.model):
+            emit(
+                {
+                    "ok": True,
+                    "status": {
+                        "state": "loading",
+                        "message": (
+                            "The native engine is unavailable on this Mac; "
+                            "downloading the MLX correction model"
+                        ),
+                    },
+                }
+            )
+            try:
+                local_dir = resolve_model_dir(
+                    args.model, args.revision, engine_only=False
+                )
+            except Exception as download_error:  # noqa: BLE001
+                reason = (
+                    f"refiner engine start failed ({engine_fallback}); "
+                    if engine_fallback
+                    else ""
+                )
+                emit(
+                    {
+                        "ok": False,
+                        "error": f"{reason}MLX fallback download failed: {download_error}",
+                    }
+                )
+                return
+        if engine_fallback is not None:
             emit(
                 {
                     "ok": True,
@@ -886,9 +1142,6 @@ def main() -> None:
                     },
                 }
             )
-    if engine_config is not None and engine_spec is None:
-        engine_fallback = "no engine binary"
-    if engine is None:
         emit(
             {
                 "ok": True,
@@ -972,10 +1225,14 @@ def main() -> None:
     else:
         prompt_prefix, prompt_suffix = split_rendered_prompt(render, system_prompt)
 
-    def build_prompt(text: str, mode_line: str = "") -> str:
+    def build_prompt(text: str, lines: tuple = (None, "")) -> str:
         if refiner:
-            system = refiner_system_prompt(refiner_vocabulary(text), mode_line)
-            return render(system, transcript_payload(text)) + think_prefill
+            spoken = transcript_payload(text)
+            lines = RequestLines(*lines).for_part(spoken)
+            system = refiner_system_prompt(
+                refiner_vocabulary(text), lines.line, lines.screen, lines.before
+            )
+            return render(system, user_turn(spoken, lines.before)) + think_prefill
         if args.transcript_only:
             text = transcript_payload(text)
         return prompt_prefix + text + prompt_suffix + think_prefill
@@ -1005,7 +1262,7 @@ def main() -> None:
             lookup = prompt_lookup
         else:
             print("prompt lookup: off, this model's cache cannot be trimmed", file=sys.stderr)
-    eos_ids = set(tokenizer.eos_token_ids)
+    eos_ids = set(tokenizer.eos_token_ids) if lookup is not None else set()
 
     # Prefix cache. The KV state of the prefix is computed once here; every
     # request deep-copies it (arrays copy in well under a millisecond) and
@@ -1049,7 +1306,7 @@ def main() -> None:
         return max(OUTPUT_TOKEN_FLOOR, min(OUTPUT_TOKEN_CEILING, budget))
 
     def run_engine(text: str, mode: tuple = (None, "")) -> dict:
-        prompt = build_prompt(text, mode[1])
+        prompt = build_prompt(text, mode)
         max_tokens = output_budget(text)
         started_at = time.perf_counter()
         reply = engine.generate(prompt, max_tokens)
@@ -1065,10 +1322,14 @@ def main() -> None:
             transcript_payload(text), output, refiner_vocabulary(text)
         )
         generated = int(reply["tokens"])
+        capped = stopped_at_cap(
+            generated, max_tokens, int(reply["prompt_tokens"]), ENGINE_CONTEXT_TOKENS
+        )
         return {
             "ok": True,
             "outputText": output,
             "diagnostics": {
+                "stoppedAtCap": capped,
                 "latencyMilliseconds": latency_ms,
                 # the engine returns the whole output at once
                 "timeToFirstTokenMilliseconds": latency_ms,
@@ -1119,15 +1380,19 @@ def main() -> None:
 
         class EnvelopePrompter:
             """Refiner prompt pieces for an engine envelope (vocabulary + transcript), with
-            the writing-mode line of the request being served (set before each job)."""
+            the writing-mode and context lines of the request being served (set before each
+            job)."""
 
-            mode_line = ""
+            lines = RequestLines()
 
             def prompt_tokens(self, text: str) -> list[int]:
-                return encode_prompt(build_prompt(text, self.mode_line))
+                return encode_prompt(build_prompt(text, self.lines))
 
             def open_prompt_tokens(self, text: str) -> list[int]:
-                system = refiner_system_prompt(refiner_vocabulary(text), self.mode_line)
+                lines = self.lines.for_part(transcript_payload(text))
+                system = refiner_system_prompt(
+                    refiner_vocabulary(text), lines.line, lines.screen, lines.before
+                )
                 rendered = render(
                     system, transcript_payload(text) + PROMPT_SPLIT_SENTINEL
                 )
@@ -1197,7 +1462,7 @@ def main() -> None:
         started_at = time.perf_counter()
         aborted = False
         info: dict = {}
-        stream.p.mode_line = mode[1]
+        stream.p.lines = RequestLines(*mode)
         try:
             info = stream.commit(text, should_abort=should_abort)
         except Aborted:
@@ -1231,15 +1496,24 @@ def main() -> None:
         started_at = time.perf_counter()
         commits, draft_tokens = stream.commits, len(stream.draft or [])
         cached = len(stream.e.tokens)
-        # A draft made under another mode line still drafts; the answer is this prompt's.
-        stream.p.mode_line = mode[1]
+        # A draft made under other mode or context lines still drafts; the answer is this
+        # prompt's.
+        stream.p.lines = RequestLines(*mode)
         try:
             ids, info = stream.final(text)
         except EngineError as error:
-            # e.g. the session's context cap: the one-shot request continues past it
+            # e.g. the session's context cap: the one-shot path (split to fit) answers instead
             print(f"stream: {error}; one-shot refine", file=sys.stderr)
             stream_reset(lost=True)
-            return run_engine(text, mode)
+            return run(text, streamed=False, mode=mode)
+        if info.get("capped"):
+            print(
+                f"refine: a streamed part stopped at its token budget "
+                f"({len(transcript_payload(text).split())} words); one-shot refine in parts",
+                file=sys.stderr,
+            )
+            stream_reset(lost=True)
+            return run(text, streamed=False, mode=mode)
         latency_ms = (time.perf_counter() - started_at) * 1000
         prompt_tokens = len(stream.p.prompt_tokens(text))
         pieces = stream.pieces(ids)
@@ -1284,9 +1558,118 @@ def main() -> None:
     ) -> dict:
         if streamed and stream is not None and stream.commits:
             return run_streamed(text, mode)
+        if refiner:
+            return run_parts(text, mode)
+        return run_one(text, mode, drafts)
+
+    # Long one-shot requests (no streamed commits: under 16 GB streaming is off by default, or a
+    # streamed release fell back). An answer that stops at a cap loses its tail, so a request
+    # whose prompt plus output budget would not fit the engine's fast context is refined in
+    # groups of whole sentences that do, and any part that still stops at a cap is refined
+    # again in halves, or left as spoken below SPLIT_MIN_WORDS. Parts are joined in order.
+    def fits_one_request(text: str, lines: tuple) -> bool:
+        prompt = encode_prompt(build_prompt(text, lines))
+        return len(prompt) + output_budget(text) <= STREAM_CONTEXT_TOKENS
+
+    def sentence_groups(text: str, lines: tuple) -> list[list[str]]:
+        words = transcript_payload(text).split()
+        if fits_one_request(text, lines):
+            return [words]
+        groups: list[list[str]] = []
+        start = 0
+        while start < len(words):
+            ends = [i + 1 for i in range(start, len(words)) if words[i][-1:] in ".?!"]
+            if not ends or ends[-1] != len(words):
+                ends.append(len(words))
+            end = 0
+            for e in ends:  # the most whole sentences that still fit
+                if not fits_one_request(with_transcript(text, words[start:e]), lines):
+                    break
+                end = e
+            if end == 0:  # one sentence too long for a request: cut it by words
+                end = ends[0]
+                while end - start > 1 and not fits_one_request(
+                    with_transcript(text, words[start:end]), lines
+                ):
+                    end = start + (end - start) // 2
+            groups.append(words[start:end])
+            start = end
+        return groups
+
+    def refine_part(text: str, mode: tuple, depth: int = 0) -> list[dict]:
+        reply = run_one(text, mode)
+        d = reply["diagnostics"]
+        if not d.get("stoppedAtCap"):
+            return [reply]
+        words = transcript_payload(text).split()
+        cap = f"{d['generatedTokenCount']} of {d['maxOutputTokenBudget']} tokens, prompt {d['promptTokenCount']}"
+        if len(words) < 2 * SPLIT_MIN_WORDS or depth >= 6:
+            print(
+                f"refine: stopped at the token cap ({cap}, {len(words)} words); "
+                "keeping this part as spoken",
+                file=sys.stderr,
+            )
+            reply["outputText"] = transcript_payload(text)
+            d["guardFired"] = True
+            return [reply]
+        print(
+            f"refine: stopped at the token cap ({cap}, {len(words)} words); "
+            "refining it again in halves",
+            file=sys.stderr,
+        )
+        k = split_point(words)
+        return refine_part(
+            with_transcript(text, words[:k]), mode, depth + 1
+        ) + refine_part(with_transcript(text, words[k:]), mode, depth + 1)
+
+    def run_parts(text: str, mode: tuple) -> dict:
+        groups = sentence_groups(text, mode)
+        if len(groups) > 1:
+            print(
+                f"refine: {sum(map(len, groups))} words do not fit one request; "
+                f"refining {len(groups)} sentence groups",
+                file=sys.stderr,
+            )
+        replies = [
+            r
+            for g in groups
+            for r in refine_part(
+                text if len(groups) == 1 else with_transcript(text, g), mode
+            )
+        ]
+        if len(replies) == 1:
+            return replies[0]
+        ds = [r["diagnostics"] for r in replies]
+        output = " ".join(o for o in (r["outputText"].strip() for r in replies) if o)
+        latency_ms = sum(d["latencyMilliseconds"] for d in ds)
+        generated = sum(d["generatedTokenCount"] for d in ds)
+        return {
+            "ok": True,
+            "outputText": output,
+            "diagnostics": {
+                **ds[0],
+                "latencyMilliseconds": latency_ms,
+                # the parts run one after another and the answer is sent once, whole
+                "timeToFirstTokenMilliseconds": latency_ms,
+                "tokensPerSecond": (
+                    generated / (latency_ms / 1000) if latency_ms > 0 else 0.0
+                ),
+                "generatedTokenCount": generated,
+                "inputCharacterCount": len(text),
+                "outputCharacterCount": len(output),
+                "maxOutputTokenBudget": sum(d["maxOutputTokenBudget"] for d in ds),
+                "promptTokenCount": sum(d["promptTokenCount"] for d in ds),
+                "cachedPromptTokenCount": sum(d["cachedPromptTokenCount"] for d in ds),
+                "guardFired": any(d["guardFired"] for d in ds),
+                "stoppedAtCap": any(d.get("stoppedAtCap") for d in ds),
+                "oneShotParts": len(replies),
+            },
+        }
+
+    def run_one(text: str, mode: tuple = (None, ""), drafts: bool = True) -> dict:
         if engine is not None:
             return run_engine(text, mode)
-        prompt = build_prompt(text, mode[1])
+        prompt = build_prompt(text, mode)
         max_tokens = output_budget(text)
         started_at = time.perf_counter()
         tokens = encode_prompt(prompt)
@@ -1345,6 +1728,8 @@ def main() -> None:
             "ok": True,
             "outputText": output,
             "diagnostics": {
+                # MLX has no fixed context; the output budget is its only cap
+                "stoppedAtCap": stopped_at_cap(generated, max_tokens),
                 "latencyMilliseconds": latency_ms,
                 "timeToFirstTokenMilliseconds": ttft_ms or 0.0,
                 "tokensPerSecond": (
@@ -1370,6 +1755,8 @@ def main() -> None:
         ready_message += "; refiner prompt and word-count guard"
     if mode_lines:
         ready_message += "; writing modes " + ", ".join(sorted(mode_lines))
+    if context_lines:
+        ready_message += "; context lines " + ", ".join(sorted(context_lines))
     if engine is not None:
         ready_message += "; native refiner engine"
         if engine_config.get("draft"):
@@ -1430,8 +1817,8 @@ def main() -> None:
                 stream_reset()
                 emit({"ok": False, "error": "empty inputText"})
                 return True
-            mode = writing_mode(mode_lines, mode_table, request.get("context"))
             context = request.get("context")
+            mode = request_lines(mode_lines, mode_table, context, context_lines, text)
             # Settings > Advanced: "prompt_lookup": false turns the drafts off for this request.
             drafts = not (isinstance(context, dict) and context.get("prompt_lookup") is False)
             try:
@@ -1494,7 +1881,7 @@ def main() -> None:
             return bool(queue)
 
         context = request.get("context")
-        mode = writing_mode(mode_lines, mode_table, context)
+        mode = request_lines(mode_lines, mode_table, context, context_lines, text)
         try:
             emit(stream_commit(text, should_abort, mode, draft_request(context)))
         except Exception as error:  # noqa: BLE001

@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# The engine runs this with `uv run --frozen --script`: these dependencies resolve only from
+# asr_server.py.lock next to this file, every wheel sha256-checked (`uv lock --script` to
+# update; tests/test_sidecar_locks.py checks the lock matches this block and the engine's pin).
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["parakeet-mlx==0.5.2", "onnx==1.23.2"]
+# ///
 """JSONL ASR sidecar: load Parakeet MLX, transcribe wav paths.
 
 Segment streaming ({"cmd":"stream_start","id":..,"segments":true}): stream_chunk audio goes
@@ -66,16 +73,134 @@ def read_wav(path: str, sample_rate: int):
     samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
     if channels > 1:
         samples = samples.reshape(-1, channels).mean(axis=1)
-    if rate != sample_rate and samples.size:
-        # Linear resample. Phonon records at the model's rate, so this only runs
-        # for imported audio, where exactness matters less than working at all.
-        duration = samples.size / rate
-        target = np.linspace(
-            0.0, duration, num=int(duration * sample_rate), endpoint=False
-        )
-        source = np.arange(samples.size, dtype=np.float32) / rate
-        samples = np.interp(target, source, samples).astype(np.float32)
-    return samples
+    return resample_linear(samples, rate, sample_rate)
+
+
+def resample_linear(samples, rate: int, sample_rate: int):
+    """Linear resample of mono float samples. Dictation records at the model's rate, so this
+    runs for imported audio and for meeting tracks recorded before 2026-11-10 (48 kHz; newer ones
+    are 16 kHz and pass through), where exactness matters less than working at all."""
+    import numpy as np
+
+    if rate == sample_rate or not samples.size:
+        return samples
+    duration = samples.size / rate
+    target = np.linspace(0.0, duration, num=int(duration * sample_rate), endpoint=False)
+    source = np.arange(samples.size, dtype=np.float64) / rate
+    return np.interp(target, source, samples).astype(np.float32)
+
+
+# A span whose loudest 20 ms frame stays under this RMS (-50 dBFS) is treated as silence and
+# never reaches the model: digital silence, or a muted or idle track's noise floor.
+QUIET_RMS = 10 ** (-50 / 20)
+
+
+def is_quiet(samples, rate: int) -> bool:
+    """True when no 20 ms frame of `samples` rises above QUIET_RMS."""
+    import numpy as np
+
+    if not samples.size:
+        return True
+    frame = max(1, rate // 50)
+    usable = samples.size // frame * frame
+    if usable == 0:
+        return float(np.sqrt(np.mean(samples**2))) < QUIET_RMS
+    frames = samples[:usable].reshape(-1, frame)
+    loudest = float(np.sqrt(np.max(np.mean(frames.astype(np.float64) ** 2, axis=1))))
+    return loudest < QUIET_RMS
+
+
+def read_span(chunks: list, start_sample: int, end_sample: int):
+    """Samples [start_sample, end_sample) of one meeting track, as (mono float samples, rate).
+
+    `chunks`: the track's chunk WAVs that cover the span, each {"path", "start_sample"} with
+    start_sample the chunk's first sample on the track. A part no chunk covers (a missing or
+    short chunk) is silence, so the span keeps its length and the times stay on the track's clock.
+    Only these chunks are read: a long meeting is never held in memory."""
+    import numpy as np
+
+    rate = None
+    pieces = []
+    for chunk in sorted(chunks, key=lambda c: int(c["start_sample"])):
+        with wave.open(chunk["path"], "rb") as wav:
+            if wav.getsampwidth() != 2:
+                raise ValueError("meeting chunks must be 16-bit PCM")
+            channels = wav.getnchannels()
+            chunk_rate = wav.getframerate()
+            first = int(chunk["start_sample"])
+            frames = wav.getnframes()
+            lo = max(start_sample, first)
+            hi = min(end_sample, first + frames)
+            if hi <= lo:
+                rate = rate or chunk_rate
+                continue
+            wav.setpos(lo - first)
+            data = wav.readframes(hi - lo)
+        if rate is not None and chunk_rate != rate:
+            raise ValueError("meeting chunks disagree on the sample rate")
+        rate = chunk_rate
+        samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+        if channels > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        pieces.append((lo, samples))
+    if rate is None:
+        raise ValueError("no chunk covers the span")
+    out = np.zeros(max(0, end_sample - start_sample), dtype=np.float32)
+    for lo, samples in pieces:
+        at = lo - start_sample
+        out[at : at + samples.size] = samples[: out.size - at]
+    return out, rate
+
+
+def words_of(sentence) -> list:
+    """A sentence's words as [{"start","end","text"}]: its tokens grouped at each token that
+    starts with a space (a word start in Parakeet's vocabulary). Empty when it has no tokens."""
+    words = []
+    for token in getattr(sentence, "tokens", None) or []:
+        text = getattr(token, "text", "") or ""
+        start = float(getattr(token, "start", 0.0))
+        end = float(getattr(token, "end", start))
+        if not words or text.startswith(" "):
+            words.append({"start": start, "end": end, "text": text})
+        else:
+            words[-1]["end"] = end
+            words[-1]["text"] += text
+    out = []
+    for word in words:
+        text = word["text"].strip()
+        if text:
+            start = round(word["start"], 3)
+            out.append(
+                {"start": start, "end": max(start, round(word["end"], 3)), "text": text}
+            )
+    return out
+
+
+def sentences_of(result) -> list:
+    """The sentences of an AlignedResult as [{"start","end","text","words"}] in seconds from
+    the start of the audio it was given; empty sentences are dropped. `words` lets the bar take
+    a dictation made during a meeting out of the "me" track."""
+    out = []
+    for sentence in getattr(result, "sentences", None) or []:
+        text = (getattr(sentence, "text", "") or "").strip()
+        if not text:
+            continue
+        start = float(getattr(sentence, "start", 0.0))
+        end = float(getattr(sentence, "end", start))
+        row = {"start": round(start, 3), "end": round(max(start, end), 3), "text": text}
+        words = words_of(sentence)
+        if words:
+            row["words"] = words
+        out.append(row)
+    return out
+
+
+def model_label(model_id: str) -> str:
+    """The model as a meeting transcript names it: the hub id, or a local folder's name only
+    (never its full path)."""
+    if os.path.isdir(model_id):
+        return "local:" + os.path.basename(os.path.normpath(model_id))
+    return model_id
 
 
 def metal_asr_config() -> dict | None:
@@ -198,8 +323,84 @@ def stream_transcriber(model, req: dict):
     return StreamTranscriber(transcribe_words, **settings)
 
 
+def _takes_entries(fn) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "entries" or p.kind is p.VAR_KEYWORD for p in params)
+
+
+def apply_terms(model, req: dict) -> str:
+    """`{"cmd": "terms", "terms": [...], "entries": [{"term", "spoken_forms"}]}` -> the model's dictionary (Metal
+    only); entries go along when the model's set_terms takes them. Returns the log line."""
+    if not hasattr(model, "set_terms"):
+        return "dictionary not applied: speech recognition runs on MLX"
+    terms = [str(t) for t in req.get("terms") or []]
+    entries = [e for e in req.get("entries") or [] if isinstance(e, dict | str)]
+    if entries and _takes_entries(model.set_terms):
+        return model.set_terms(terms, entries=entries)
+    return model.set_terms(terms)
+
+
+def apply_screen_terms(model, req: dict) -> str:
+    """`{"cmd": "screen_terms", "terms": [...]}`: this dictation's screen terms ([] clears them)."""
+    if not hasattr(model, "set_screen_terms"):
+        return "screen terms not applied: speech recognition runs on MLX"
+    return model.set_screen_terms([str(t) for t in req.get("terms") or []])
+
+
+def model_source(model_id: str, revision: str | None) -> str:
+    """Where the Parakeet weights load from. An existing directory (the engine's PHONON_ASR_MODEL_DIR: a folder in
+    the pinned snapshot's layout, config.json + model.safetensors + tokenizer files) is used as it is, revision
+    ignored, for both MLX and pa (pa_client reads <source>/model.safetensors). Otherwise a hub id at a revision
+    listed in model_pins.json (never a branch): the snapshot is downloaded and sha256-checked first, and
+    parakeet_mlx, which has no revision argument, loads that folder.
+
+    A pin with "mlx_layout" (the published fine-tuned int8 ONNX model, the one Windows and Linux run) fetches only
+    its listed files plus the MLX repository's config and tokenizer files, both sha256-checked, and loads the
+    folder asr_convert builds from them once, itself checked against the pinned sha256 of the result."""
+    if os.path.isdir(model_id):
+        return model_id
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+    from huggingface_hub import snapshot_download
+
+    entry = model_pins.load_pins().get(model_id) or {}
+    layout = entry.get("mlx_layout")
+    if not layout:
+        return model_pins.verified_snapshot(
+            model_id, revision, lambda: snapshot_download(model_id, revision=revision), label="speech model"
+        )
+    files = sorted(entry["files"])
+    onnx_dir = model_pins.verified_snapshot(
+        model_id,
+        revision,
+        lambda: snapshot_download(model_id, revision=revision, allow_patterns=files),
+        label="speech model",
+    )
+    layout_repo = layout["repo"]
+    layout_revision = model_pins.pinned_revision(layout_repo)
+    layout_dir = model_pins.verified_snapshot(
+        layout_repo,
+        layout_revision,
+        lambda: snapshot_download(layout_repo, revision=layout_revision, allow_patterns=layout["files"]),
+        label="speech model layout",
+        only=layout["files"],
+    )
+    try:
+        from asr_convert import converted_model
+    except ImportError:
+        from sidecar.asr_convert import converted_model
+    return converted_model(model_id, revision, onnx_dir, layout_dir, entry)
+
+
 def main() -> None:
-    model_id = "mlx-community/parakeet-tdt-0.6b-v2"
+    model_id = "Infatoshi/phonon-asr-parakeet-tdt-0.6b-v2-onnx"
     revision = None
     args = sys.argv[1:]
     for i, a in enumerate(args):
@@ -207,6 +408,12 @@ def main() -> None:
             model_id = args[i + 1]
         elif a == "--revision" and i + 1 < len(args):
             revision = args[i + 1]
+    if revision is None and not os.path.isdir(model_id):
+        try:
+            from model_pins import pinned_revision
+        except ImportError:
+            from sidecar.model_pins import pinned_revision
+        revision = pinned_revision(model_id)
 
     emit(
         {
@@ -234,13 +441,15 @@ def main() -> None:
     metal_cfg = metal_asr_config()
     metal = False
     try:
-        # parakeet_mlx has no revision argument, so pin by resolving the exact
-        # snapshot first and loading it from disk.
-        source = model_id
-        if revision or metal_cfg:
-            from huggingface_hub import snapshot_download
-
-            source = snapshot_download(model_id, revision=revision)
+        source = model_source(model_id, revision)
+        if not os.path.isdir(model_id):
+            # The pinned version is on disk: note it as Phonon's, and drop older versions of
+            # this model that Phonon fetched (cache_gc's manifest) from the cache.
+            try:
+                from cache_gc import prune_in_background
+            except ImportError:
+                from sidecar.cache_gc import prune_in_background
+            prune_in_background(model_id, revision, "speech model")
         model = None
         if metal_cfg:
             try:
@@ -326,12 +535,18 @@ def main() -> None:
         # the user's dictionary for in-decode boosting (Metal only), from the engine
         if cmd == "terms":
             try:
-                if hasattr(model, "set_terms"):
-                    note = model.set_terms(req.get("terms") or [])
-                else:
-                    note = "dictionary not applied: speech recognition runs on MLX"
+                note = apply_terms(model, req)
             except Exception as e:  # noqa: BLE001  (a bad list must not take the sidecar down)
                 note = f"dictionary not applied: {e}"
+                traceback.print_exc(file=sys.stderr)
+            print(f"asr_server: {note}", file=sys.stderr, flush=True)
+            continue
+        # unfamiliar terms read off the screen, for the dictation under way (Metal rescoring only)
+        if cmd == "screen_terms":
+            try:
+                note = apply_screen_terms(model, req)
+            except Exception as e:  # noqa: BLE001
+                note = f"screen terms not applied: {e}"
                 traceback.print_exc(file=sys.stderr)
             print(f"asr_server: {note}", file=sys.stderr, flush=True)
             continue
@@ -575,6 +790,41 @@ def main() -> None:
             except Exception as e:  # noqa: BLE001
                 emit({"type": "error", "id": rid, "msg": f"transcribe failed: {e}"})
                 traceback.print_exc(file=sys.stderr)
+            continue
+        if cmd == "transcribe_span":
+            # One bounded piece of one meeting track (the engine sends one at a time, only while
+            # no dictation is under way). Answers {"type":"span"} with sentence times in seconds
+            # from start_sample. Nothing of the audio or its text goes to stderr.
+            rid = req.get("id")
+            t1 = time.perf_counter()
+            try:
+                start = int(req.get("start_sample") or 0)
+                end = int(req.get("end_sample") or 0)
+                if end <= start:
+                    raise ValueError("empty span")
+                samples, rate = read_span(req.get("chunks") or [], start, end)
+                quiet = is_quiet(samples, rate)
+                sentences = []
+                if not quiet:
+                    audio = resample_linear(
+                        samples, rate, model.preprocessor_config.sample_rate
+                    )
+                    sentences = sentences_of(transcribe_samples(model, audio))
+                emit(
+                    {
+                        "type": "span",
+                        "id": rid,
+                        "sentences": sentences,
+                        "quiet": quiet,
+                        "audio_seconds": round((end - start) / rate, 3),
+                        "seconds": time.perf_counter() - t1,
+                        "model": model_label(model_id),
+                    }
+                )
+            except Exception as e:  # noqa: BLE001
+                emit(
+                    {"type": "error", "id": rid, "msg": f"transcribe span failed: {e}"}
+                )
             continue
         if cmd == "ping":
             emit({"type": "pong"})

@@ -1,11 +1,11 @@
 //! Put finished text into whatever window has focus.
 //!
-//! Two paths, for the same reason macOS keeps two. `SendInput` with Unicode key
-//! events types the text directly and leaves the clipboard alone, which is what a
-//! user wants for a short phrase. It is slow and lossy for long text, and some
-//! windows drop synthetic key events, so anything long, and anything that fails,
-//! goes through the clipboard and Control-V instead. The previous clipboard text
-//! is put back afterwards.
+//! The clipboard and Control-V, as on macOS; the dictation stays on the
+//! clipboard by default, or the previous clipboard text is put back when
+//! settings.json `clipboard_after_paste` is "restore". Nothing is typed key by key: Windows 11's
+//! Notepad turns typed key events into "Can ??????", repeats and gaps
+//! (2026-11-05 and 2026-11-12), while the same text pasted arrives intact. When
+//! the clipboard cannot be used, the caller keeps the text for the user.
 
 use std::ffi::c_void;
 
@@ -16,80 +16,126 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_CONTROL,
-    VK_V,
+    SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
 };
 
-/// Above this many UTF-16 units, typing the text one key event at a time is slow
-/// enough for the user to watch it happen. Paste instead.
-const TYPE_LIMIT: usize = 200;
+use crate::settings::ClipboardAfterPaste;
+
 const CF_UNICODETEXT: u32 = 13;
 
-/// Insert `text` into the focused window. Returns the path that was used.
-pub fn insert(text: &str) -> Result<&'static str> {
+/// Whether a paste now would land nowhere (see `pipeline::nowhere_to_paste`):
+/// Control-V into the desktop, the taskbar or no window at all is dropped
+/// without a word, and the clipboard restore then took the text away too.
+pub fn nowhere_to_paste() -> bool {
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_null() {
+        return crate::pipeline::nowhere_to_paste("", false, true);
+    }
+    let mut class = [0u16; 256];
+    let length = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+    let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    crate::pipeline::nowhere_to_paste(&class, pid == std::process::id(), false)
+}
+
+/// The window in front now, as a number to compare later (0 for none).
+pub fn foreground() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Whether the window `foreground()` returned still exists.
+pub fn still_open(window: isize) -> bool {
+    window != 0 && unsafe { IsWindow(window as _) } != 0
+}
+
+/// Insert `text` into the focused window. `after` says what the clipboard holds
+/// afterwards (settings.json `clipboard_after_paste`). Returns the path that was used.
+pub fn insert(text: &str, after: ClipboardAfterPaste) -> Result<&'static str> {
     if text.is_empty() {
         return Ok("skipped");
     }
-    let units: Vec<u16> = text.encode_utf16().collect();
-    if units.len() <= TYPE_LIMIT {
-        match type_text(&units) {
-            Ok(()) => return Ok("typed"),
-            Err(error) => {
-                eprintln!("phonon: typing failed, pasting instead: {error:#}");
+    // The clipboard work runs on its own thread with a time limit: GetClipboardData
+    // and EmptyClipboard wait on the clipboard's current owner without one, and an
+    // owner that stops answering held the dictation until it recovered (25 s in the
+    // Windows 11 QA VM with a hung OLE owner, 2026-11-12). Past the limit the
+    // caller keeps the text for the user (tray: Copy last dictation) and says so.
+    // Phonon does not type it instead: typed key events reached Windows 11 Notepad
+    // with characters lost or changed in 2 of 6 idle trials (Unicode events) and
+    // 2 of 2 under CPU load (real key presses), where a paste is exact. The stuck thread
+    // may still put the dictation on the clipboard later; nothing presses
+    // Control-V after this returns, so it cannot paste late.
+    let owned = text.to_string();
+    match bounded(CLIPBOARD_WAIT, move || load_clipboard(&owned, after)) {
+        Some(Ok(previous)) => {
+            press_paste().context("send Control-V")?;
+            if let Some(previous) = after.to_restore(previous) {
+                // The target window reads the clipboard on its own schedule.
+                // Restoring it instantly would race the paste.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let _ = set_clipboard_text(&previous);
             }
+            Ok("pasted")
         }
+        Some(Err(error)) => Err(error),
+        None => Err(anyhow::anyhow!(
+            "the clipboard did not answer within {} ms",
+            CLIPBOARD_WAIT.as_millis()
+        )),
     }
-    paste_text(text)?;
-    Ok("pasted")
 }
 
-/// Send every code unit as a Unicode key press and release.
-fn type_text(units: &[u16]) -> Result<()> {
-    let mut events: Vec<INPUT> = Vec::with_capacity(units.len() * 2);
-    for unit in units {
-        for up in [false, true] {
-            let mut input: INPUT = unsafe { std::mem::zeroed() };
-            input.r#type = INPUT_KEYBOARD;
-            input.Anonymous.ki = KEYBDINPUT {
-                wVk: 0,
-                wScan: *unit,
-                dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 },
-                time: 0,
-                dwExtraInfo: 0,
-            };
-            events.push(input);
-        }
-    }
-    let sent = unsafe {
-        SendInput(
-            events.len() as u32,
-            events.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        )
+/// Read the text to restore later (unless the user keeps the dictation on the
+/// clipboard), then put `text` on the clipboard. Returns the text to restore.
+fn load_clipboard(text: &str, after: ClipboardAfterPaste) -> Result<Option<String>> {
+    let previous = match after {
+        ClipboardAfterPaste::Restore => read_clipboard_text(),
+        ClipboardAfterPaste::Dictation => None,
     };
-    if sent as usize != events.len() {
-        bail!("SendInput accepted {sent} of {} events", events.len());
-    }
-    Ok(())
-}
-
-/// Put `text` on the clipboard, press Control-V, then put the old text back.
-fn paste_text(text: &str) -> Result<()> {
-    let previous = read_clipboard_text();
     set_clipboard_text(text).context("write the clipboard")?;
-    press_paste().context("send Control-V")?;
-    // The target window reads the clipboard on its own schedule. Restoring it
-    // instantly would race the paste.
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    if let Some(previous) = previous {
-        let _ = set_clipboard_text(&previous);
-    }
-    Ok(())
+    Ok(previous)
 }
 
-/// Open the clipboard, retrying briefly: another process may hold it.
+/// How long reading the previous clipboard and writing the dictation may take
+/// together. Both normally finish in a few milliseconds; a clipboard manager or
+/// remote-desktop client that holds it open briefly gets a few seconds.
+const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_millis(3000);
+
+/// Run `work` on its own thread and give up waiting after `wait`. A thread
+/// that is still stuck is left behind.
+fn bounded<T: Send + 'static>(
+    wait: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.recv_timeout(wait).ok()
+}
+
+/// Leave `text` on the clipboard, for the user to paste (the tray's recent list).
+/// Bounded like the paste: a hung clipboard owner must not hold up the caller.
+pub fn copy(text: &str) -> Result<()> {
+    let owned = text.to_string();
+    match bounded(COPY_WAIT, move || set_clipboard_text(&owned)) {
+        Some(result) => result.context("write the clipboard"),
+        None => bail!(
+            "the clipboard did not answer within {} ms",
+            COPY_WAIT.as_millis()
+        ),
+    }
+}
+
+const COPY_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Open the clipboard, retrying for up to 2 s: another process may hold it
+/// (the paste as a whole is bounded by `CLIPBOARD_WAIT`).
 fn open_clipboard() -> Result<()> {
-    for _ in 0..20 {
+    for _ in 0..80 {
         if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
             return Ok(());
         }
@@ -190,4 +236,29 @@ fn press_paste() -> Result<()> {
         bail!("SendInput accepted {sent} of {} paste events", events.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_read_that_never_answers_is_abandoned_in_time() {
+        let started = Instant::now();
+        let result = bounded(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(30));
+            7
+        });
+        assert_eq!(result, None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_read_that_answers_is_kept() {
+        assert_eq!(
+            bounded(CLIPBOARD_WAIT, || Some("before".to_string())),
+            Some(Some("before".to_string()))
+        );
+    }
 }

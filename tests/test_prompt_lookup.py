@@ -77,7 +77,7 @@ def decode(source, max_tokens=64, draft_tokens=16):
 
 
 def test_output_is_the_greedy_output_with_the_transcript_as_draft():
-    model, result = decode(WORDS)
+    _model, result = decode(WORDS)
     assert result["tokens"] == greedy(FakeModel(), PROMPT, 64)
     # two rewritten words: far fewer passes than one per token
     assert result["passes"] < len(result["tokens"]) // 2

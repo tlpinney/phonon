@@ -3,20 +3,35 @@
 //! Protocol (stdin/stdout, one JSON object per line):
 //!   {"cmd":"status"}
 //!   {"cmd":"transcribe","path":"/tmp/x.wav","id":"..."}
-//!   {"cmd":"polish","text":"...","id":"...","context":"<ocr>","app":{"bundle_id":"...","name":"...","url_host":"..."},"textbox":{...}}
+//!   {"cmd":"polish","text":"...","id":"...","context":"<ocr>","app":{"bundle_id":"...","name":"...","url_host":"..."},"textbox":{...},"screen_terms":["..."]}
 //!   {"cmd":"prewarm"}  — dictation started; no event in reply
 //!   {"cmd":"stream_start","id":"...","app":{...}} / {"cmd":"stream_chunk","id":"...","pcm16":"<base64>"} /
 //!   {"cmd":"stream_stop","id":"..."}  — live audio; with streaming refine a segment stream
 //!   {"cmd":"stream_finish","id":"..."}  — key up of a segment stream with all its audio sent:
 //!   the release transcription starts now; the `transcribe` that follows releases the result
-//!   {"cmd":"screen_context","id":"...","text":"..."}  — screen text for the open stream
+//!   {"cmd":"screen_context","id":"...","text":"...","screen_terms":["..."]}  — screen text for
+//!   the open stream; `screen_terms` (optional) are merged into the dictation's screen terms
+//!   {"cmd":"screen_terms","terms":["..."]}  — unfamiliar terms read off the screen at key down
+//!   for this dictation: favored by the ASR and listed in the refiner's envelope until the
+//!   dictation's polish or `dictation_end`; an empty list clears them
 //!   {"cmd":"stream_app","id":"...","app":{...}}  — the open stream's target app, once resolved
 //!   {"cmd":"reload_dictionary"}
+//!   {"cmd":"byok","base_url":"https://…/v1","model":"…","api_key":"…","timeout_ms":6000}
+//!   — the user's own OpenAI-compatible endpoint refines instead of the local refiner,
+//!   which stays the fallback; without base_url/model it is off. Memory only.
 //!   {"cmd":"edit_observed","id":"...","pasted":"...","edited":"...","end_reason":"...","record":false}
 //!   {"cmd":"edit_decision","id":"...","index":0,"decision":"approved|rejected|undone"}
+//!   {"cmd":"meeting_span","id":"...","chunks":[{"path":"...","start_sample":0}],"start_sample":0,"end_sample":0}
+//!   — one span of a recorded meeting's track, run when no dictation is under way (meeting.rs)
+//!   {"cmd":"dictation_end","id":"..."}  — a dictation ended with no WAV or stream to finish
+//!   (discarded, too short, the mic failed): releases the hold `prewarm` / `stream_start` took
 //!   {"cmd":"shutdown"}
 //!
 //! Events (stdout):
+//!   {"type":"meeting_span","id":"...","sentences":[{"start":0.5,"end":1.2,"text":"..."}],"quiet":false,
+//!    "audio_seconds":60,"seconds":0.4,"model":"..."}  — or {"type":"meeting_span","id":"...","error":"..."}
+//!   {"type":"dictation","quiet":true}  — dictation stopped (true) or started (false) holding
+//!   meeting work back (meeting.rs holds); sent at the first poll and on every change
 //!   {"type":"stream","name":"asr|llm","state":"loading|ready|error","pct":0.5,"msg":"...","load_ms":123}
 //!   {"type":"ready","stream_refine":true}  — all required streams ready; streaming refine on
 //!   (the bar then sends the last partial chunk at key up and {"cmd":"screen_context"})
@@ -29,6 +44,7 @@
 pub mod app_context;
 pub mod data;
 pub mod edits;
+pub mod meeting;
 pub mod pairs;
 mod paths;
 pub mod session_context;
@@ -95,6 +111,17 @@ pub enum EngineEvent {
         source: String,
         complete: bool,
     },
+    /// A meeting span answered: the sidecar's reply (`sentences`, `quiet`, `audio_seconds`,
+    /// `seconds`, `model`), or `{"error": msg}`. Never a dictation error.
+    MeetingSpan {
+        id: String,
+        body: serde_json::Value,
+    },
+    /// Dictation started or stopped holding meeting work back (`meeting::QuietWatch`):
+    /// `{"type":"dictation","quiet":..}`. The bar pauses its meeting cleanup while not quiet.
+    DictationQuiet {
+        quiet: bool,
+    },
     Error {
         id: Option<String>,
         msg: String,
@@ -110,6 +137,10 @@ pub struct Engine {
     started: Instant,
     /// FIFO of polish requests (serve-json returns in order).
     polish_requests: Vec<PolishRequest>,
+    /// The user's own OpenAI-compatible endpoint (`{"cmd":"byok"}`), off when None.
+    byok: Option<phonon_llm::byok::Endpoint>,
+    /// Endpoint requests in flight, by polish request id.
+    byok_jobs: HashMap<String, ByokJob>,
     dictionary: data::DictionaryFile,
     styles: app_context::StylePreferenceCache,
     /// Capitalizations of ordinary words seen this session, in memory only.
@@ -132,6 +163,11 @@ pub struct Engine {
     /// Screen text captured at key down for the open stream, so background commits are built
     /// from the same dictionary envelope as the final polish.
     stream_screen_text: Option<(String, String)>,
+    /// Unfamiliar terms read off the screen for the dictation under way (`screen_terms`),
+    /// normalized and capped at `data::MAX_SCREEN_TERMS`. Sent to the ASR as they change and
+    /// cleared (there too) when the dictation's polish goes out or it ends without one, so
+    /// they never reach the next dictation or a meeting span.
+    active_screen_terms: Vec<String>,
     /// Segment streams the bar finished at key up (`stream_finish`) before its `transcribe`
     /// with the WAV: the release ASR runs while the WAV is written, and the result goes out
     /// once the WAV's speech gate has spoken.
@@ -141,10 +177,12 @@ pub struct Engine {
     /// when the speaker stops inside the last chunk the final polish asks for the same one.
     stream_envelope: Option<(String, String, String)>,
     /// The open stream's target app category (`stream_start` / `stream_app`), so background
-    /// commits carry the writing mode the final polish will use; and the category the last
-    /// commit went out with.
+    /// commits carry the writing mode the final polish will use; and the category and
+    /// writing mode the last commit went out with.
     stream_category: Option<(String, app_context::AppCategory)>,
-    stream_commit_category: Option<app_context::AppCategory>,
+    /// The open stream's target bundle id and page host, for a per-app or per-site writing mode.
+    stream_bundle: Option<(String, String, Option<String>)>,
+    stream_commit_category: (Option<app_context::AppCategory>, Option<String>),
     /// The open stream whose background drafts go out as `draft` results: settings.json
     /// `live_text` as of its `stream_start` (re-read only when the file changed), so a
     /// flipped setting applies from the next dictation without an engine restart.
@@ -158,6 +196,12 @@ pub struct Engine {
     /// Sent dictations waiting for the AI's reply, which may spell what was meant
     /// (`suggested_intended`, kept for review). Only with local history on.
     pending_replies: session_context::PendingReplies,
+    /// Dictation as the meeting queue sees it, and the meeting spans waiting for the speech
+    /// model (`meeting.rs`): one at a time, never while a dictation is under way.
+    dictation: meeting::DictationActivity,
+    meeting_spans: meeting::MeetingSpans,
+    /// Last dictation state sent to the bar (`{"type":"dictation","quiet":..}`).
+    dictation_quiet: meeting::QuietWatch,
 }
 
 /// Words a recognizer must produce for a clip the energy gate called silent to go out anyway.
@@ -213,6 +257,73 @@ struct PolishRequest {
     /// Local history is on: the app and text-box context may be kept in the
     /// corpus entry. Off, nothing read from the screen or a field is written.
     keep_context: bool,
+    /// The writing mode the text is laid out for (line breaks): the user's pick for
+    /// the app, else the app category's mode.
+    mode: Option<String>,
+}
+
+/// Dictionary terms sent to the user's own endpoint with a transcript.
+const BYOK_VOCABULARY_CAP: usize = 80;
+
+/// A request to the user's own endpoint (issue #24) running beside the local refiner.
+struct ByokJob {
+    deadline: Instant,
+    reply: std::sync::mpsc::Receiver<Result<String>>,
+}
+
+/// The endpoint's text for request `id`, waiting until its deadline at most;
+/// None (use the local result) on an error, a timeout or no request.
+fn take_byok_result(jobs: &mut HashMap<String, ByokJob>, id: Option<&str>) -> Option<String> {
+    let job = jobs.remove(id?)?;
+    let wait = job.deadline.saturating_duration_since(Instant::now());
+    match job.reply.recv_timeout(wait) {
+        Ok(Ok(text)) => Some(text),
+        Ok(Err(error)) => {
+            eprintln!("phonon engine: own endpoint failed, local result used: {error:#}");
+            None
+        }
+        Err(_) => {
+            eprintln!("phonon engine: own endpoint timed out, local result used");
+            None
+        }
+    }
+}
+
+/// The endpoint's text survives the output guard (it is not swapped back for the raw
+/// transcript); otherwise the local refiner's result is the better fallback.
+fn byok_text_passes(dictionary: &data::DictionaryFile, source: &str, remote: &str) -> bool {
+    let guarded = safe_polish_output(dictionary, source, remote).text;
+    let raw = dictionary.apply_exact_replacements(source).text;
+    guarded != raw || dictionary.apply_exact_replacements(remote.trim()).text == raw
+}
+
+/// Line breaks of the inserted text: numbered lists one per line in every mode but
+/// casual; the greeting and sign-off on their own lines only in email (`email_layout`),
+/// never in Slack or Teams, even with formal picked for them. A chat app in formal mode also
+/// gets the greeting and sign-off newlines the refiner wrote itself joined back
+/// (`linebreak::chat_join`); lists stay.
+fn final_layout(text: &str, mode: &str, category: Option<app_context::AppCategory>) -> String {
+    use app_context::AppCategory;
+    if category == Some(AppCategory::Email) {
+        app_context::email_layout(&phonon_llm::linebreak::lists(text))
+    } else if mode == "formal"
+        && matches!(category, Some(AppCategory::WorkChat | AppCategory::Chat))
+    {
+        phonon_llm::linebreak::layout(&phonon_llm::linebreak::chat_join(text), mode, false)
+    } else {
+        phonon_llm::linebreak::layout(text, mode, false)
+    }
+}
+
+/// The refiner's writing mode for an app category (`polish_server.WRITING_MODE_BY_CATEGORY`).
+fn category_mode(category: Option<app_context::AppCategory>) -> &'static str {
+    match category.map(|category| category.as_str()) {
+        // a chat message, personal or at work (Slack, Teams, Discord): casual
+        Some("chat") | Some("work_chat") => "casual",
+        Some("email") => "formal",
+        Some("ai_prompt") | Some("code") => "prompt",
+        _ => "minimal",
+    }
 }
 
 impl Engine {
@@ -236,7 +347,9 @@ impl Engine {
         );
         let mut asr = AsrSidecar::spawn_with(root, stream_refine)?;
         let dictionary = data::DictionaryFile::load()?;
-        if let Err(error) = asr.set_terms(&dictionary.asr_terms()) {
+        if let Err(error) =
+            asr.set_term_entries(&dictionary.asr_terms(), &dictionary.asr_term_entries())
+        {
             eprintln!("phonon engine: ASR dictionary terms not sent: {error:#}");
         }
         let mut polish_config = data::polish_config()?;
@@ -252,6 +365,8 @@ impl Engine {
             root: root.to_path_buf(),
             started: Instant::now(),
             polish_requests: Vec::new(),
+            byok: None,
+            byok_jobs: HashMap::new(),
             dictionary,
             styles: app_context::StylePreferenceCache::new(None),
             repeated_edits: edits::RepeatedEdits::default(),
@@ -267,14 +382,19 @@ impl Engine {
             stream_refine,
             segment_streams: HashMap::new(),
             stream_screen_text: None,
+            active_screen_terms: Vec::new(),
             finishing: HashMap::new(),
             stream_envelope: None,
             stream_category: None,
-            stream_commit_category: None,
+            stream_bundle: None,
+            stream_commit_category: (None, None),
             live_text_stream: None,
             session_dictionary: session_context::SessionDictionary::default(),
             pending_sends: session_context::PendingSends::default(),
             pending_replies: session_context::PendingReplies::default(),
+            dictation: meeting::DictationActivity::default(),
+            meeting_spans: meeting::MeetingSpans::default(),
+            dictation_quiet: meeting::QuietWatch::default(),
         })
     }
 
@@ -322,12 +442,23 @@ impl Engine {
                         });
                     }
                 }
+                AsrEvent::Span { id, body } => {
+                    if self.meeting_spans.finish(id.as_deref()) {
+                        out.push(EngineEvent::MeetingSpan {
+                            id: id.unwrap_or_default(),
+                            body,
+                        });
+                    }
+                }
                 AsrEvent::Result {
                     id,
                     text,
                     seconds,
                     partial,
                 } => {
+                    if let Some(request_id) = id.as_deref().filter(|_| !partial) {
+                        self.dictation.asr_done(request_id, Instant::now());
+                    }
                     if id.as_deref() == Some(STARTUP_ASR_BATCH_ID) {
                         if asr_smoke_passed(&text) {
                             self.startup_asr_text = Some(text.clone());
@@ -415,6 +546,21 @@ impl Engine {
                     }
                 }
                 AsrEvent::Error { id, msg } => {
+                    if self.meeting_spans.finish(id.as_deref()) {
+                        // the id only: the message goes to the bar, which shows it on Notes
+                        eprintln!(
+                            "phonon engine: meeting span {} failed",
+                            id.as_deref().unwrap_or("?")
+                        );
+                        out.push(EngineEvent::MeetingSpan {
+                            id: id.unwrap_or_default(),
+                            body: json!({"error": msg}),
+                        });
+                        continue;
+                    }
+                    if let Some(request_id) = id.as_deref() {
+                        self.dictation.asr_done(request_id, Instant::now());
+                    }
                     if let Some(request_id) =
                         id.as_deref().filter(|i| self.finishing.contains_key(*i))
                     {
@@ -538,16 +684,42 @@ impl Engine {
                                 });
                             }
                         } else {
+                            // The user's own endpoint, when set and in time; the guard in
+                            // finish_correction still applies to its text.
+                            let text = match take_byok_result(&mut self.byok_jobs, id.as_deref()) {
+                                Some(remote)
+                                    if byok_text_passes(
+                                        &self.dictionary,
+                                        &request.source_text,
+                                        &remote,
+                                    ) =>
+                                {
+                                    remote
+                                }
+                                _ => text,
+                            };
                             let mut corrected = finish_correction(
                                 &self.dictionary,
                                 &request.source_text,
                                 &text,
                                 &request.style,
+                                // no mode, no opener restore
+                                request.mode.as_deref().unwrap_or(""),
                             );
                             let app_category = request.app.as_ref().map(|app| app.category);
                             let keep = request.keep_context;
-                            if app_category == Some(app_context::AppCategory::Email) {
-                                corrected.text = app_context::email_layout(&corrected.text);
+                            corrected.text = final_layout(
+                                &corrected.text,
+                                request.mode.as_deref().unwrap_or("minimal"),
+                                app_category,
+                            );
+                            // spoken phone numbers, money and dates as digits, on the final
+                            // text as measured (after the line breaks)
+                            if self.styles.number_pass() {
+                                corrected.text = phonon_llm::numpass::apply(
+                                    &request.source_text,
+                                    &corrected.text,
+                                );
                             }
                             if let Some(recording_id) = id
                                 .as_ref()
@@ -558,9 +730,10 @@ impl Engine {
                                     &corrected.text,
                                     corrected.applied.clone(),
                                     request.screen_context_terms,
-                                    request
-                                        .keep_context
-                                        .then_some((request.session_terms, request.session_dictionary)),
+                                    request.keep_context.then_some((
+                                        request.session_terms,
+                                        request.session_dictionary,
+                                    )),
                                     data::LlmMetadata {
                                         latency_ms,
                                         ttft_ms,
@@ -583,6 +756,7 @@ impl Engine {
                                 app_category,
                                 keep,
                             );
+                            self.dictation.touch(Instant::now());
                             out.push(EngineEvent::PolishResult {
                                 id,
                                 text: corrected.text,
@@ -615,7 +789,27 @@ impl Engine {
                             }
                             _ => Vec::new(),
                         };
-                        let corrected = finish_correction(&self.dictionary, &source, &text, &style);
+                        // the draft's writing mode, resolved as the final polish resolves it
+                        let (bundle, host) = match &self.stream_bundle {
+                            Some((stream_id, bundle, host)) if *stream_id == id => {
+                                (Some(bundle.clone()), host.clone())
+                            }
+                            _ => (None, None),
+                        };
+                        let category = match &self.stream_category {
+                            Some((stream_id, category)) if *stream_id == id => Some(*category),
+                            _ => None,
+                        };
+                        let mode = self
+                            .styles
+                            .writing_mode_for(bundle.as_deref(), host.as_deref())
+                            .unwrap_or_else(|| category_mode(category).to_string());
+                        let mut corrected =
+                            finish_correction(&self.dictionary, &source, &text, &style, &mode);
+                        // the number pass too, so live text shows what would be pasted
+                        if self.styles.number_pass() {
+                            corrected.text = phonon_llm::numpass::apply(&source, &corrected.text);
+                        }
                         out.push(EngineEvent::DraftResult {
                             id,
                             text: corrected.text,
@@ -696,7 +890,57 @@ impl Engine {
                 stream_refine: self.stream_refine,
             });
         }
+        out.extend(self.pump_meeting_spans());
+        // After the pump, which mirrors the engine's dictation state into the holds.
+        if let Some(quiet) = self
+            .dictation_quiet
+            .update(self.dictation.quiet(Instant::now()))
+        {
+            out.push(EngineEvent::DictationQuiet { quiet });
+        }
         out
+    }
+
+    /// `{"cmd":"meeting_span"}`: queue one span of a meeting track for the speech model.
+    pub fn queue_meeting_span(&mut self, request: meeting::SpanRequest) -> Vec<EngineEvent> {
+        self.meeting_spans.push(request);
+        self.pump_meeting_spans()
+    }
+
+    /// Hand the sidecar the next meeting span when the model is free: both stacks ready, no
+    /// meeting span in it, and no dictation under way (no stream, no transcript or correction
+    /// owed, no key held, none in the last `meeting::QUIET_AFTER_DICTATION`).
+    fn pump_meeting_spans(&mut self) -> Vec<EngineEvent> {
+        // Engine state that means a dictation is under way, as holds that go stale (meeting.rs):
+        // a stream the bar abandoned or a result that never came cannot pin the queue for good.
+        let now = Instant::now();
+        self.dictation
+            .mirror("stream", !self.segment_streams.is_empty(), now);
+        self.dictation
+            .mirror("finishing", !self.finishing.is_empty(), now);
+        self.dictation
+            .mirror("polish", !self.polish_requests.is_empty(), now);
+        let idle = self.stacks_ready() && self.dictation.quiet(now);
+        let Some(request) = self.meeting_spans.next(idle) else {
+            return Vec::new();
+        };
+        // a dictation's screen terms must never bias a meeting
+        self.clear_screen_terms();
+        match self.asr.transcribe_span(
+            &request.id,
+            &request.chunks,
+            request.start_sample,
+            request.end_sample,
+        ) {
+            Ok(()) => Vec::new(),
+            Err(error) => {
+                self.meeting_spans.finish(Some(&request.id));
+                vec![EngineEvent::MeetingSpan {
+                    id: request.id,
+                    body: json!({"error": format!("send span: {error:#}")}),
+                }]
+            }
+        }
     }
 
     pub fn transcribe(&mut self, path: &Path, id: Option<&str>) -> Result<()> {
@@ -710,6 +954,7 @@ impl Engine {
         source: &str,
     ) -> Result<()> {
         if let Some(id) = id.filter(|id| !id.starts_with("__phonon_")) {
+            self.dictation.key_up(Instant::now());
             let metadata = data::register_recording(path, source)?;
             self.recording_ids
                 .insert(id.to_string(), metadata.id.clone());
@@ -742,6 +987,11 @@ impl Engine {
                 );
             }
         }
+        // Asked of the sidecar from here on (a stream finished at key up already was, above):
+        // meeting spans wait for its answer.
+        if let Some(request_id) = id.filter(|id| !id.starts_with("__phonon_")) {
+            self.dictation.asr_sent(request_id, Instant::now());
+        }
         if let Some(stream_id) = id.filter(|id| self.segment_streams.contains_key(*id)) {
             // The closed segments are transcribed already; only the open one is left.
             self.segment_streams.remove(stream_id);
@@ -755,6 +1005,7 @@ impl Engine {
     /// WAV follows (corpus entry, speech gate) and releases the result. For any other
     /// stream this is `stream_stop`.
     pub fn stream_finish(&mut self, id: Option<&str>) -> Result<()> {
+        self.dictation.key_up(Instant::now());
         let Some(stream_id) = id.filter(|id| self.segment_streams.contains_key(*id)) else {
             return self.asr.stream_stop(id);
         };
@@ -831,6 +1082,7 @@ impl Engine {
         id: Option<&str>,
         app: Option<&serde_json::Value>,
     ) -> Result<()> {
+        self.dictation.key_down(Instant::now());
         if let (true, Some(stream_id)) = (self.stream_refine && self.llm_ready, id) {
             self.segment_streams.clear();
             self.segment_streams
@@ -840,7 +1092,8 @@ impl Engine {
             self.finishing.clear();
             self.stream_envelope = None;
             self.stream_category = None;
-            self.stream_commit_category = None;
+            self.stream_bundle = None;
+            self.stream_commit_category = (None, None);
             self.live_text_stream = self.styles.live_text().then(|| stream_id.to_string());
             if let Some(app) = app {
                 self.stream_app(stream_id, app);
@@ -865,13 +1118,15 @@ impl Engine {
     /// arrives after key down); later commits carry its category.
     pub fn stream_app(&mut self, id: &str, app: &serde_json::Value) {
         if self.segment_streams.contains_key(id) {
-            self.stream_category = app_context::AppContext::from_request(app)
-                .map(|app| (id.to_string(), app.category));
+            let app = app_context::AppContext::from_request(app);
+            self.stream_category = app.as_ref().map(|app| (id.to_string(), app.category));
+            self.stream_bundle = app.map(|app| (id.to_string(), app.bundle_id, app.url_host));
         }
     }
 
-    /// The `context` of a background commit for the stream `id`: the app category only,
-    /// the one key the refiner's prompt depends on.
+    /// The app category of a background commit for the stream `id` (its `context` also
+    /// carries the writing mode and the stream's screen text; the text before the cursor
+    /// arrives only with the final polish, so drafts are made without that line).
     fn stream_commit_context(&self, id: Option<&str>) -> Option<app_context::AppCategory> {
         match (&self.stream_category, id) {
             (Some((stream_id, category)), Some(id)) if stream_id == id => Some(*category),
@@ -897,18 +1152,32 @@ impl Engine {
             _ => String::new(),
         };
         let category = self.stream_commit_context(id);
+        let (bundle, host) = match (&self.stream_bundle, id) {
+            (Some((stream_id, bundle, host)), Some(id)) if stream_id == id => {
+                (Some(bundle.clone()), host.clone())
+            }
+            _ => (None, None),
+        };
+        let mode = self
+            .styles
+            .writing_mode_for(bundle.as_deref(), host.as_deref());
         if matches!(&self.stream_envelope, Some((t, s, _)) if *t == text && *s == screen)
-            && category == self.stream_commit_category
+            && (category, mode.clone()) == self.stream_commit_category
         {
             return None; // a round that heard nothing new: the sidecar has this one already
         }
-        let input = self
-            .dictionary
-            .prepare_polish_input_with_context(&text, &screen);
+        let input = self.dictionary.prepare_polish_input_with_screen_terms(
+            &text,
+            &screen,
+            &self.active_screen_terms,
+        );
         let live = id.filter(|id| self.live_text_stream.as_deref() == Some(*id));
-        let context = app_context::with_writing_mode(
-            stream_commit_json(category, live.map(|id| (id, index))),
-            self.styles.writing_mode().as_deref(),
+        let context = app_context::with_screen_text(
+            app_context::with_writing_mode(
+                stream_commit_json(category, live.map(|id| (id, index))),
+                mode.as_deref(),
+            ),
+            &screen,
         );
         let polisher = self.polisher.as_mut()?;
         let error = polisher
@@ -916,13 +1185,16 @@ impl Engine {
             .err()
             .map(|error| format!("stream commit: {error:#}"));
         self.stream_envelope = Some((text, screen, input));
-        self.stream_commit_category = category;
+        self.stream_commit_category = (category, mode);
         error
     }
 
     /// A reloaded dictionary; envelopes built from the old one are dropped.
     pub fn set_dictionary(&mut self, dictionary: data::DictionaryFile) {
-        if let Err(error) = self.asr.set_terms(&dictionary.asr_terms()) {
+        if let Err(error) = self
+            .asr
+            .set_term_entries(&dictionary.asr_terms(), &dictionary.asr_term_entries())
+        {
             eprintln!("phonon engine: ASR dictionary terms not sent: {error:#}");
         }
         self.dictionary = dictionary;
@@ -938,9 +1210,61 @@ impl Engine {
             {
                 input.clone()
             }
-            _ => self
-                .dictionary
-                .prepare_polish_input_with_session(text, screen_text, session_terms),
+            _ => self.dictionary.prepare_polish_input_with_terms(
+                text,
+                screen_text,
+                &self.active_screen_terms,
+                session_terms,
+            ),
+        }
+    }
+
+    /// `{"cmd":"screen_terms"}`: replace the dictation's screen terms (an empty list clears
+    /// them) and hand them to the ASR at once, so the release decode already favors them.
+    pub fn set_screen_terms(&mut self, terms: &[String]) {
+        let terms = data::normalize_screen_terms(terms);
+        self.replace_screen_terms(terms, true);
+    }
+
+    /// Add `terms` to the dictation's screen terms (`screen_terms` on `screen_context` or
+    /// `polish`); `to_asr` sends the merged list to the ASR too.
+    pub fn add_screen_terms(&mut self, terms: &[String], to_asr: bool) {
+        if terms.is_empty() {
+            return;
+        }
+        let merged = data::normalize_screen_terms(
+            &self
+                .active_screen_terms
+                .iter()
+                .chain(terms)
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        self.replace_screen_terms(merged, to_asr);
+    }
+
+    /// The dictation is over (its polish went out, or it ended without one): its screen
+    /// terms go, in the ASR too. Nothing is sent when there were none.
+    pub fn clear_screen_terms(&mut self) {
+        if !self.active_screen_terms.is_empty() {
+            self.replace_screen_terms(Vec::new(), true);
+        }
+    }
+
+    pub fn active_screen_terms(&self) -> &[String] {
+        &self.active_screen_terms
+    }
+
+    fn replace_screen_terms(&mut self, terms: Vec<String>, to_asr: bool) {
+        if terms != self.active_screen_terms {
+            // envelopes built with the old terms no longer match
+            self.stream_envelope = None;
+        }
+        self.active_screen_terms = terms;
+        if to_asr {
+            if let Err(error) = self.asr.set_screen_terms(&self.active_screen_terms) {
+                eprintln!("phonon engine: ASR screen terms not sent: {error:#}");
+            }
         }
     }
 
@@ -989,6 +1313,7 @@ impl Engine {
     }
 
     pub fn stream_stop(&mut self, id: Option<&str>) -> Result<()> {
+        self.dictation.key_up(Instant::now());
         self.asr.stream_stop(id)
     }
 
@@ -1027,7 +1352,8 @@ impl Engine {
             bail!("the correction model is not ready yet");
         }
         let app = app.and_then(app_context::AppContext::from_request);
-        let (session_terms, session_dictionary) = self.session_terms(text, app.as_ref(), keep_context);
+        let (session_terms, session_dictionary) =
+            self.session_terms(text, app.as_ref(), keep_context);
         let input = self.polish_envelope(text, screen_text, &session_terms);
         // Re-parsed only when settings.json changes, so an approval applies
         // to the very next dictation without a read per preview.
@@ -1036,23 +1362,41 @@ impl Engine {
             None => Vec::new(),
         };
         let textbox = textbox.and_then(app_context::TextboxContext::from_request);
+        let mode = self.styles.writing_mode_for(
+            app.as_ref().map(|app| app.bundle_id.as_str()),
+            app.as_ref().and_then(|app| app.url_host.as_deref()),
+        );
         let context = app_context::with_prompt_lookup(
-            app_context::with_writing_mode(
-                app_context::polish_context(app.as_ref(), &style, textbox.as_ref()),
-                self.styles.writing_mode().as_deref(),
+            app_context::with_screen_text(
+                app_context::with_writing_mode(
+                    app_context::polish_context(app.as_ref(), &style, textbox.as_ref()),
+                    mode.as_deref(),
+                ),
+                screen_text,
             ),
             self.styles.prompt_lookup(),
         );
+        let layout_mode = mode
+            .clone()
+            .unwrap_or_else(|| category_mode(app.as_ref().map(|app| app.category)).to_string());
         self.polish_requests.push(PolishRequest {
             id: id.map(str::to_string),
             source_text: text.to_string(),
-            screen_context_terms: self.dictionary.screen_confirmed_terms(text, screen_text),
+            screen_context_terms: data::normalize_screen_terms(
+                &self
+                    .dictionary
+                    .screen_confirmed_terms(text, screen_text)
+                    .into_iter()
+                    .chain(self.active_screen_terms.iter().cloned())
+                    .collect::<Vec<_>>(),
+            ),
             session_terms,
             session_dictionary,
             app,
             style,
             textbox,
             keep_context,
+            mode: Some(layout_mode.clone()),
         });
         let Some(polisher) = self.polisher.as_mut() else {
             bail!("the required local correction model is unavailable");
@@ -1061,7 +1405,45 @@ impl Engine {
             self.polish_requests.pop();
             return Err(error);
         }
+        // The user's own endpoint refines the same transcript beside the local refiner;
+        // the local result stands in whenever it fails or is late.
+        if let (Some(endpoint), Some(id)) = (self.byok.clone(), id) {
+            let mut vocabulary = self
+                .polish_requests
+                .last()
+                .map(|r| r.screen_context_terms.clone())
+                .unwrap_or_default();
+            for term in self.dictionary.asr_terms() {
+                if vocabulary.len() >= BYOK_VOCABULARY_CAP {
+                    break;
+                }
+                if !vocabulary.contains(&term) {
+                    vocabulary.push(term);
+                }
+            }
+            let system = phonon_llm::byok::system_prompt(Some(&layout_mode), &vocabulary);
+            let transcript = text.to_string();
+            let (tx, rx) = mpsc::channel();
+            let deadline = Instant::now() + endpoint.timeout;
+            thread::spawn(move || {
+                let _ = tx.send(phonon_llm::byok::complete(&endpoint, &system, &transcript));
+            });
+            self.byok_jobs.insert(
+                id.to_string(),
+                ByokJob {
+                    deadline,
+                    reply: rx,
+                },
+            );
+        }
         Ok(())
+    }
+
+    /// `{"cmd":"byok"}`: set or clear the user's own endpoint (issue #24). The bar
+    /// reads the key from the Keychain and sends it here; it is kept in memory only.
+    pub fn set_byok(&mut self, endpoint: Option<phonon_llm::byok::Endpoint>) {
+        self.byok = endpoint;
+        self.byok_jobs.clear();
     }
 
     pub fn polish_available(&self) -> bool {
@@ -1070,7 +1452,16 @@ impl Engine {
 
     /// Dictation started. Best effort: a sidecar that is not ready simply
     /// misses the hint.
+    /// `{"cmd":"dictation_end"}`: the bar ended a dictation without a WAV or a stream to finish
+    /// (a discarded or too-short one, a microphone that failed to start). Releases the key hold
+    /// that `prewarm` / `stream_start` took; nothing reaches the sidecars.
+    pub fn dictation_end(&mut self) {
+        self.dictation.key_up(Instant::now());
+        self.clear_screen_terms();
+    }
+
     pub fn prewarm_polish(&mut self) -> Result<()> {
+        self.dictation.key_down(Instant::now());
         match self.polisher.as_mut() {
             Some(polisher) if self.llm_ready => polisher.prewarm(),
             _ => Ok(()),
@@ -1144,7 +1535,10 @@ impl Engine {
         if self.pending_replies.is_empty() {
             return;
         }
-        for (reply, text) in self.pending_replies.take_replied(std::time::SystemTime::now()) {
+        for (reply, text) in self
+            .pending_replies
+            .take_replied(std::time::SystemTime::now())
+        {
             let fixes = session_context::suggest_fixes(&reply.sent, &text);
             if fixes.is_empty() {
                 continue;
@@ -1200,7 +1594,9 @@ fn await_session_send(
         category,
         Some(app_context::AppCategory::Code | app_context::AppCategory::AiPrompt)
     );
-    let (Some(id), true) = (id, coding) else { return };
+    let (Some(id), true) = (id, coding) else {
+        return;
+    };
     if pasted.trim().is_empty() || !settings.session_context() {
         return;
     }
@@ -1213,7 +1609,9 @@ fn await_session_send(
     else {
         return;
     };
-    let offset = std::fs::metadata(&session).map(|meta| meta.len()).unwrap_or(0);
+    let offset = std::fs::metadata(&session)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
     pending.add(session_context::PendingSend {
         id: id.to_string(),
         pasted: pasted.to_string(),
@@ -1227,9 +1625,15 @@ fn await_session_send(
 fn update_recording_raw(recording_id: &str, raw_text: &str) -> Result<()> {
     let mut recording = data::load_recording_by_id(recording_id)?;
     recording.raw_transcript = raw_text.trim().to_string();
+    if !recording.raw_transcript.is_empty() {
+        // If ASR decoded real words, the clip contained speech even when the RMS gate
+        // was too conservative on a quiet mic.
+        recording.speech_detected = Some(true);
+    }
     data::save_recording(&recording)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_recording_final(
     recording_id: &str,
     final_text: &str,
@@ -1268,13 +1672,21 @@ fn safe_polish_output(
 
 /// The one path from a refiner output to the text the user sees: the final polish result
 /// and the live-text drafts both go through it, so the overlay shows what would be pasted.
+/// `mode`: the writing mode the refiner ran under ("" when unknown: no opener restore,
+/// `phonon_llm::opener::MODES`).
 fn finish_correction(
     dictionary: &data::DictionaryFile,
     source: &str,
     polished: &str,
     style: &[String],
+    mode: &str,
 ) -> data::CorrectionResult {
-    let mut corrected = safe_polish_output(dictionary, source, polished);
+    // The opener the refiner dropped ("Okay, ...") goes back first, before the guard: the
+    // guard's deletion check would otherwise read the dropped opener as a lost word and
+    // swap the whole correction for the raw transcript.
+    let polished =
+        phonon_llm::opener::restore(source, data::extract_transcript_payload(polished), mode);
+    let mut corrected = safe_polish_output(dictionary, source, &polished);
     corrected.text = app_context::apply_style(&corrected.text, style, dictionary);
     corrected
 }
@@ -1571,12 +1983,17 @@ pub fn run_engine_serve() -> Result<()> {
                         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
                         let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
                         eng.stream_screen_context(id, text);
+                        eng.add_screen_terms(&screen_terms_field(&v, "screen_terms"), true);
                     }
+                    "screen_terms" => eng.set_screen_terms(&screen_terms_field(&v, "terms")),
                     "polish" => {
                         let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
                         let context = v.get("context").and_then(|x| x.as_str()).unwrap_or("");
                         let id = v.get("id").and_then(|x| x.as_str());
-                        if let Err(e) = eng.polish_request(
+                        // the polish is the dictation's last step: its screen terms apply to it
+                        // and then go, so they never reach the next dictation
+                        eng.add_screen_terms(&screen_terms_field(&v, "screen_terms"), false);
+                        let outcome = eng.polish_request(
                             text,
                             context,
                             id,
@@ -1585,9 +2002,32 @@ pub fn run_engine_serve() -> Result<()> {
                             v.get("local_history")
                                 .and_then(|x| x.as_bool())
                                 .unwrap_or(false),
-                        ) {
+                        );
+                        eng.clear_screen_terms();
+                        if let Err(e) = outcome {
                             emit(&json!({"type":"error","id":id,"msg":format!("{e:#}")}));
                         }
+                    }
+                    "dictation_end" => eng.dictation_end(),
+                    "meeting_span" => match meeting::SpanRequest::from_command(&v) {
+                        Ok(request) => {
+                            for ev in eng.queue_meeting_span(request) {
+                                emit_engine_event(&ev);
+                            }
+                        }
+                        Err(msg) => {
+                            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            emit_engine_event(&EngineEvent::MeetingSpan {
+                                id: id.to_string(),
+                                body: json!({ "error": msg }),
+                            });
+                        }
+                    },
+                    "byok" => {
+                        let endpoint = phonon_llm::byok::Endpoint::from_command(&v);
+                        let on = endpoint.is_some();
+                        eng.set_byok(endpoint);
+                        emit(&json!({"type":"status","kind":"byok","on":on}));
                     }
                     "prewarm" => {
                         if let Err(e) = eng.prewarm_polish() {
@@ -1651,6 +2091,19 @@ pub fn run_engine_serve() -> Result<()> {
 
 const STDIN_CLOSED: &str = "\u{0}stdin closed";
 
+/// A command's string array `field` (`screen_terms`), non-strings skipped; empty if absent.
+fn screen_terms_field(v: &serde_json::Value, field: &str) -> Vec<String> {
+    v.get(field)
+        .and_then(|x| x.as_array())
+        .map(|terms| {
+            terms
+                .iter()
+                .filter_map(|term| term.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn emit(v: &serde_json::Value) {
     // Not println!: that panics when the bar has already gone (a quit closes our stdout).
     let mut out = std::io::stdout().lock();
@@ -1709,6 +2162,11 @@ fn emit_engine_event(ev: &EngineEvent) {
             "app_category": app_category,
         })),
         EngineEvent::DraftResult { .. } => emit(&draft_json(ev).unwrap_or_default()),
+        EngineEvent::MeetingSpan { .. } => emit(&meeting_span_json(ev).unwrap_or_default()),
+        EngineEvent::DictationQuiet { quiet } => emit(&json!({
+            "type": "dictation",
+            "quiet": quiet,
+        })),
         EngineEvent::Error { id, msg } => emit(&json!({
             "type": "error",
             "id": id,
@@ -1738,6 +2196,21 @@ fn draft_json(ev: &EngineEvent) -> Option<serde_json::Value> {
     }))
 }
 
+/// `{"type":"meeting_span","id":..,"sentences":[..],..}` (or `"error"`) for a meeting span;
+/// None for any other event. A type of its own, so the bar never reads it as a dictation's.
+fn meeting_span_json(ev: &EngineEvent) -> Option<serde_json::Value> {
+    let EngineEvent::MeetingSpan { id, body } = ev else {
+        return None;
+    };
+    let mut out = match body {
+        serde_json::Value::Object(map) => serde_json::Value::Object(map.clone()),
+        _ => json!({}),
+    };
+    out["type"] = json!("meeting_span");
+    out["id"] = json!(id);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1747,9 +2220,222 @@ mod tests {
     };
     use super::{draft_json, draft_source, finish_correction, stream_commit_json, EngineEvent};
     use crate::app_context::AppCategory;
+
+    #[test]
+    fn screen_terms_are_read_from_commands_leniently() {
+        let v = serde_json::json!({"cmd":"screen_terms","terms":["cuBLAS", 3, "H100"]});
+        assert_eq!(
+            super::screen_terms_field(&v, "terms"),
+            vec!["cuBLAS", "H100"]
+        );
+        let polish = serde_json::json!({"cmd":"polish","text":"x"});
+        assert!(super::screen_terms_field(&polish, "screen_terms").is_empty());
+    }
     use crate::data::{DictionaryEntry, DictionaryFile};
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_meeting_span_goes_out_under_its_own_type() {
+        use super::meeting_span_json;
+        let answered = EngineEvent::MeetingSpan {
+            id: "m1:mic:0".into(),
+            body: json!({"type":"span","id":"m1:mic:0","sentences":[{"start":0.5,"end":1.0,"text":"Hi."}],
+                         "quiet":false,"seconds":0.2}),
+        };
+        let out = meeting_span_json(&answered).unwrap();
+        assert_eq!(out["type"], "meeting_span");
+        assert_eq!(out["id"], "m1:mic:0");
+        assert_eq!(out["sentences"][0]["end"], 1.0);
+        let failed = EngineEvent::MeetingSpan {
+            id: "m1:call:3".into(),
+            body: json!({"error": "transcribe span failed"}),
+        };
+        let out = meeting_span_json(&failed).unwrap();
+        assert_eq!(
+            (out["type"].as_str(), out["error"].as_str()),
+            (Some("meeting_span"), Some("transcribe span failed"))
+        );
+        let other = EngineEvent::Error {
+            id: None,
+            msg: "x".into(),
+        };
+        assert!(meeting_span_json(&other).is_none());
+    }
+
+    /// Issue #24: the endpoint's text wins only when it arrives in time and passes
+    /// the guard; an error, a timeout, a hung server or a runaway reply all fall back
+    /// to the local result.
+    #[test]
+    fn own_endpoint_falls_back_to_the_local_result() {
+        use super::{byok_text_passes, take_byok_result, ByokJob};
+        use std::time::{Duration, Instant};
+        let mut jobs: HashMap<String, ByokJob> = HashMap::new();
+        let job = |result: Option<anyhow::Result<String>>, wait_ms: u64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Some(result) = result {
+                tx.send(result).unwrap();
+            } else {
+                std::mem::forget(tx); // never answers
+            }
+            ByokJob {
+                deadline: Instant::now() + Duration::from_millis(wait_ms),
+                reply: rx,
+            }
+        };
+        jobs.insert("ok".into(), job(Some(Ok("Remote text.".into())), 500));
+        jobs.insert(
+            "err".into(),
+            job(Some(Err(anyhow::anyhow!("HTTP 500"))), 500),
+        );
+        jobs.insert("late".into(), job(None, 200));
+        assert_eq!(
+            take_byok_result(&mut jobs, Some("ok")).as_deref(),
+            Some("Remote text.")
+        );
+        assert_eq!(take_byok_result(&mut jobs, Some("err")), None);
+        let started = Instant::now();
+        assert_eq!(take_byok_result(&mut jobs, Some("late")), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waits only to the deadline"
+        );
+        assert_eq!(take_byok_result(&mut jobs, Some("unknown")), None);
+        assert_eq!(take_byok_result(&mut jobs, None), None);
+        assert!(jobs.is_empty());
+
+        // a real HTTP endpoint that accepts and never answers: the local result stands
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = phonon_llm::byok::Endpoint {
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "m".into(),
+            api_key: String::new(),
+            timeout: Duration::from_millis(600),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + endpoint.timeout;
+        std::thread::spawn(move || {
+            let _ = tx.send(phonon_llm::byok::complete(&endpoint, "S", "t"));
+        });
+        jobs.insert(
+            "hung".into(),
+            ByokJob {
+                deadline,
+                reply: rx,
+            },
+        );
+        assert_eq!(take_byok_result(&mut jobs, Some("hung")), None);
+        drop(listener);
+
+        let dictionary = DictionaryFile::default();
+        let source = "run v llm on black well tonight and log the throughput";
+        assert!(byok_text_passes(
+            &dictionary,
+            source,
+            "Run vLLM on Blackwell tonight and log the throughput."
+        ));
+        assert!(!byok_text_passes(&dictionary, source, ""), "empty reply");
+        assert!(
+            !byok_text_passes(
+                &dictionary,
+                source,
+                &"Sure! Here is a long answer. ".repeat(20)
+            ),
+            "an answer instead of a correction"
+        );
+        assert!(
+            byok_text_passes(&dictionary, "ship it", "ship it"),
+            "unchanged is fine"
+        );
+    }
+
+    #[test]
+    fn greeting_and_sign_off_lines_only_in_email() {
+        use super::final_layout;
+        let text = "Hi Sarah, the build is green. Thanks, Chris";
+        // Slack and Teams with formal picked: the message stays one line
+        assert_eq!(
+            final_layout(text, "formal", Some(AppCategory::WorkChat)),
+            text
+        );
+        // email: greeting and sign-off on their own lines
+        let email = final_layout(text, "formal", Some(AppCategory::Email));
+        assert!(email.starts_with("Hi Sarah,\n"), "{email:?}");
+        assert!(email.contains("\nThanks"), "{email:?}");
+        // numbered lists break in both, as before
+        let steps = "Hi Sarah, two things: 1. ship it 2. tag it";
+        assert_eq!(
+            final_layout(steps, "formal", Some(AppCategory::WorkChat)),
+            "Hi Sarah, two things:\n1. ship it\n2. tag it"
+        );
+        assert!(final_layout(steps, "formal", Some(AppCategory::Email))
+            .contains("\n1. ship it\n2. tag it"));
+        assert_eq!(
+            final_layout("1. eggs 2. milk", "casual", Some(AppCategory::Chat)),
+            "1. eggs 2. milk"
+        );
+    }
+
+    #[test]
+    fn model_written_greeting_and_sign_off_lines_join_only_in_chat() {
+        use super::final_layout;
+        // RLQv4U's formal output on a public fmt_v0 email probe
+        let model = "Hello team,\n\nThe dependencies are pinned. Please let me know.\n\nBest regards,\nChris";
+        assert_eq!(
+            final_layout(model, "formal", Some(AppCategory::WorkChat)),
+            "Hello team, the dependencies are pinned. Please let me know. Best regards, Chris"
+        );
+        // the mail app keeps the email layout; other categories are untouched
+        let email = final_layout(model, "formal", Some(AppCategory::Email));
+        assert!(email.starts_with("Hello team,\n"), "{email:?}");
+        assert!(email.contains("\nChris"), "{email:?}");
+        for category in [None, Some(AppCategory::Docs), Some(AppCategory::Other)] {
+            assert_eq!(final_layout(model, "formal", category), model);
+        }
+        // a list inside the chat message keeps its lines
+        let steps = "Hi Sarah,\n\nTwo things:\n1. ship it\n2. tag it\n\nThanks,\nChris";
+        assert_eq!(
+            final_layout(steps, "formal", Some(AppCategory::WorkChat)),
+            "Hi Sarah, Two things:\n1. ship it\n2. tag it\n\nThanks,\nChris"
+        );
+    }
+
+    #[test]
+    fn layout_modes_follow_the_category_table() {
+        use super::category_mode;
+        assert_eq!(category_mode(Some(AppCategory::Chat)), "casual");
+        // a chat message is casual at work too (Slack, Teams, Google Chat)
+        assert_eq!(category_mode(Some(AppCategory::WorkChat)), "casual");
+        assert_eq!(category_mode(Some(AppCategory::Email)), "formal");
+        assert_eq!(category_mode(Some(AppCategory::Code)), "prompt");
+        assert_eq!(category_mode(Some(AppCategory::AiPrompt)), "prompt");
+        assert_eq!(category_mode(Some(AppCategory::Docs)), "minimal");
+        assert_eq!(category_mode(Some(AppCategory::Other)), "minimal");
+        assert_eq!(category_mode(None), "minimal");
+        // unknown apps, and a browser whose tab address could not be read, stay minimal
+        for (bundle, host) in [
+            ("com.example.unknown", None),
+            ("com.google.Chrome", None),
+            ("com.apple.Safari", Some("example.org")),
+        ] {
+            let category = crate::app_context::categorize(bundle, host);
+            assert_eq!(
+                category_mode(Some(category)),
+                "minimal",
+                "{bundle} {host:?}"
+            );
+        }
+        for (bundle, host) in [
+            ("com.tinyspeck.slackmacgap", None),
+            ("com.microsoft.teams2", None),
+            ("com.hnc.Discord", None),
+            ("com.google.Chrome", Some("app.slack.com")),
+            ("com.google.Chrome", Some("chat.google.com")),
+        ] {
+            let category = crate::app_context::categorize(bundle, host);
+            assert_eq!(category_mode(Some(category)), "casual", "{bundle} {host:?}");
+        }
+    }
 
     #[test]
     fn a_live_text_draft_maps_to_a_draft_result_event() {
@@ -1816,12 +2502,58 @@ mod tests {
             ..DictionaryFile::default()
         };
         let style = vec!["lowercase_start".to_string()];
-        let corrected =
-            finish_correction(&dictionary, "run vee llm now", "Run vee llm now.", &style);
+        let corrected = finish_correction(
+            &dictionary,
+            "run vee llm now",
+            "Run vee llm now.",
+            &style,
+            "minimal",
+        );
         let mut expected = safe_polish_output(&dictionary, "run vee llm now", "Run vee llm now.");
         expected.text = crate::app_context::apply_style(&expected.text, &style, &dictionary);
         assert_eq!(corrected.text, expected.text);
         assert!(corrected.text.contains("vLLM"));
+    }
+
+    #[test]
+    fn the_correction_path_restores_a_dropped_opener() {
+        use super::final_layout;
+        let dictionary = DictionaryFile::default();
+        let corrected = finish_correction(
+            &dictionary,
+            "okay so the build is green",
+            "So the build is green.",
+            &[],
+            "prompt",
+        );
+        assert_eq!(corrected.text, "Okay, so the build is green.");
+        // then the line breaks, as in the final polish
+        let corrected = finish_correction(
+            &dictionary,
+            "and the steps are 1. pull 2. build",
+            "The steps are 1. Pull 2. Build.",
+            &[],
+            "prompt",
+        );
+        assert_eq!(
+            final_layout(&corrected.text, "prompt", None),
+            "And the steps are\n1. Pull\n2. Build."
+        );
+        // formal, or a request without a mode: the refiner's text as it is (with a fix
+        // beside the dropped opener, or the guard swaps in the raw transcript)
+        for mode in ["formal", ""] {
+            let corrected = finish_correction(
+                &dictionary,
+                "okay the bild is green and the tests pass",
+                "The build is green and the tests pass.",
+                &[],
+                mode,
+            );
+            assert_eq!(
+                corrected.text, "The build is green and the tests pass.",
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

@@ -83,37 +83,59 @@ class MetalParakeet:
         rewrite="boosted",
         pa_dir=None,
         timeout_s=10.0,
+        max_restarts=2,
+        rescore=None,
     ):
         """weights: the Parakeet snapshot's model.safetensors (pa converts it at startup) or an exported .bin;
         pa_dir: pa.metal and melfb.npy (default: the dev layout, the directory above bin/pa); rewrite: boosted
         (default, the ASR lane's cb446: only committed walks a bonus pushed take the dictionary spelling,
         tdt_decode.detok --rewrite boosted), all, none. Dictionary boosting starts off; set_terms turns it on.
-        A window over capacity is answered on the MLX model (loaded on first use). Any failure of the helper (a
-        window it could not decode, no answer within timeout_s, it exits) answers that window on MLX and keeps
-        the helper off for the rest of the session (sticky: the next window does not pay the failure again)."""
+        A window over capacity is answered on the MLX model (loaded on first use). Transient failures (timeout
+        under GPU contention, helper exit) answer that window on MLX and respawn the helper up to max_restarts
+        consecutive times (re-sending any active dictionary); exceeding max_restarts latches Metal ASR off for
+        the rest of the session. rescore (default: PHONON_ASR_RESCORE, on unless "0"): the greedy decode runs
+        unboosted and dictionary terms come from acoustic span rescoring after it (asr_terms); off: the in-decode
+        trie boosting."""
+        if rescore is None:
+            rescore = os.environ.get("PHONON_ASR_RESCORE", "1").strip() not in (
+                "0",
+                "false",
+                "off",
+                "",
+            )
+        self.rescore = bool(rescore)
+        self.entries, self.screen_terms = [], []
+        self.last_rescore = []  # per window: (heard text, term, score heard, score cand, replaced)
+        self._encode = None
         self.model = model  # LightModel (or a parakeet-mlx model): vocabulary, durations, time_ratio, fallback
         self.max_mel = max_mel  # 8192 mel frames = 81.9 s (encoder 1024 frames)
         self.gpu_mel = gpu_mel  # send the samples: pa computes get_logmel's log-mel on the GPU (melfb.npy)
         # per window: an answer later than this means a stuck GPU path
         self.timeout_s = timeout_s
         self.pa_bin = pa
+        self._weights = weights
+        self._max_restarts = max(0, int(max_restarts))
+        self._consecutive_failures = 0
         # per call JSON lines: samples, frames, path, GPU / wall ms; open for the session
         self.log = open(log, "a") if log else None  # noqa: SIM115
         self.dead = False
-        e = dict(
+        self._pa_env = dict(
             os.environ,
             PA_DIR=pa_dir or os.path.dirname(os.path.abspath(pa)) + "/..",
             **(env or {}),
         )
         self.terms, self.rewrite = None, rewrite
-        self.p = subprocess.Popen(
-            [pa, weights, "serve", str(max_mel)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            env=e,
-        )
+        self.p = self._spawn()
         self.last_ms = (0.0, 0.0, 0.0)
         self.last_spans, self.last_boost = [], (0, 0)
+
+    def _spawn(self):
+        return subprocess.Popen(
+            [self.pa_bin, self._weights, "serve", str(self.max_mel)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=self._pa_env,
+        )
 
     def __getattr__(self, name):
         # preprocessor_config, transcribe, transcribe_stream, ...: the model's
@@ -131,21 +153,42 @@ class MetalParakeet:
             "dead",
             "timeout_s",
             "pa_bin",
+            "_weights",
+            "_pa_env",
+            "_max_restarts",
+            "_consecutive_failures",
+            "rescore",
+            "entries",
+            "screen_terms",
+            "last_rescore",
+            "_encode",
         ):
             raise AttributeError(name)
         return getattr(self.model, name)
 
-    def set_terms(self, terms):
-        """Boost these dictionary terms (canonical spellings) from the next window on; an empty list turns boosting
-        off. Returns a line for the log. The MLX fallback does not boost."""
-        try:  # the sidecar dir on sys.path, or imported as a package
-            import asr_terms
-        except ImportError:
-            from . import asr_terms
-
-        terms = [t for t in dict.fromkeys(t.strip() for t in terms) if t]
+    def set_terms(self, terms, entries=None):
+        """Use these dictionary terms (canonical spellings) from the next window on; an empty list turns the
+        dictionary off. entries: the same terms with their spoken forms ({"term", "spoken_forms"} or VocabEntry);
+        terms missing from entries count as entries without spoken forms. Rescoring mode keeps them for the
+        after-decode rescoring (the helper's decode stays unboosted); otherwise the helper boosts them in-decode.
+        Returns a line for the log. The MLX fallback does not boost."""
+        asr_terms = _asr_terms()
+        terms = [t for t in dict.fromkeys(str(t).strip() for t in terms or ()) if t]
+        ents = [asr_terms._entry(e) for e in entries or ()]
+        ents = [e for e in ents if e.term]
+        known = {e.term.lower() for e in ents}
+        ents += [asr_terms.VocabEntry(t) for t in terms if t.lower() not in known]
         if self.dead:
             return "dictionary not applied: Metal ASR is off"
+        self.entries = ents
+        if self.rescore:
+            self.terms = terms or None
+            n = len(asr_terms.merge_vocabulary(ents, max_terms=None))
+            if not ents:
+                return "dictionary rescoring off"
+            return f"dictionary rescoring {n} of {len(ents)} terms (acoustic span rescoring)"
+        if self.p is None:
+            self.p = self._spawn()
         flat = asr_terms.flat_trie(self.model.vocabulary, terms) if terms else None
         words = flat if flat is not None else np.zeros(0, dtype=np.uint32)
         try:
@@ -164,6 +207,108 @@ class MetalParakeet:
         if not self.terms:
             return "dictionary boosting off"
         return f"dictionary boosting {len(terms)} terms ({len(words) * 4 // 1024} KB)"
+
+    def set_screen_terms(self, screen_terms):
+        """Terms read off the screen for the dictation under way: rescoring candidates beside the dictionary
+        until replaced or cleared ([]). Returns a line for the log."""
+        self.screen_terms = [
+            t for t in dict.fromkeys(str(t).strip() for t in screen_terms or ()) if t
+        ]
+        if not self.screen_terms:
+            return "screen terms cleared"
+        if not self.rescore:
+            return f"{len(self.screen_terms)} screen terms kept (rescoring is off: not used)"
+        return f"{len(self.screen_terms)} screen terms for this dictation"
+
+    def rescore_vocabulary(self):
+        """The rescoring vocabulary: all deduplicated dictionary entries and this dictation's screen terms.
+        Post-greedy candidate matching is pure Python and caps acoustic rescoring at max_candidates per window,
+        so no alphabetical dictionary truncation is needed."""
+        return _asr_terms().merge_vocabulary(
+            self.entries, self.screen_terms, max_terms=None
+        )
+
+    def rescore_spans(self, jobs, timeout_s=None):
+        """jobs: (f_start, f_end, prefix tokens, heard tokens, candidate tokens) over the last decoded window ->
+        [(log P(heard), log P(cand))] from pa (request 0xFFFFFFFE), or None when the helper is off or fails (a
+        failure counts as a failed window: the helper restarts or turns off)."""
+        if self.dead or self.p is None:
+            return None
+        jobs = list(jobs)
+        if not jobs:
+            return []
+        parts = [struct.pack("<2I", 0xFFFFFFFE, len(jobs))]
+        for f0, f1, prefix, heard, cand in jobs:
+            parts.append(struct.pack("<2I", int(f0), int(f1)))
+            for seq in (prefix, heard, cand):
+                seq = np.asarray(seq, dtype="<u4")
+                parts.append(struct.pack("<I", len(seq)) + seq.tobytes())
+        try:
+            self.p.stdin.write(b"".join(parts))
+            self.p.stdin.flush()
+            raw = self._read(4, first=True, timeout_s=timeout_s) + self._read(
+                8 * len(jobs) - 4
+            )
+        except Exception as ex:  # noqa: BLE001  (the helper exited, its pipe broke or it did not answer)
+            self._recover_or_off(f"rescore: {ex!r}", stuck=isinstance(ex, TimeoutError))
+            return None
+        sc = np.frombuffer(raw, dtype="<f4").reshape(len(jobs), 2)
+        return [(float(a), float(b)) for a, b in sc]
+
+    def rescore_rows(self, rows, n_frames):
+        """Dictionary terms into the greedy decode's rows: exact spoken forms first, then acoustic rescoring of the
+        spans that look like a term. -> [(row start, row end, text)], sorted, non-overlapping (the rows'
+        trailing punctuation stays outside); self.last_rescore keeps each rescored span's scores."""
+        self.last_rescore = []
+        vocab = self.rescore_vocabulary()
+        if not vocab or not rows:
+            return []
+        at = _asr_terms()
+        voc = self.model.vocabulary
+        words = at.align_words(
+            rows,
+            voc,
+            n_frames,
+            tuple(getattr(self.model, "durations", (0, 1, 2, 3, 4))),
+        )
+        reps = []
+        locked = set()
+        for r in at.apply_spoken_forms(words, vocab):
+            a, b = words[r.w_start], words[r.w_end - 1]
+            if b.t_end > a.t_start:
+                reps.append((a.t_start, b.t_end, r.text))
+                locked.update(range(r.w_start, r.w_end))
+        if self._encode is None:
+            enc, unk = at.bpe_encoder(voc)
+
+            def encode(text):  # no candidate for a spelling the vocabulary cannot write
+                ids = enc(text)
+                return [] if unk in ids else ids
+
+            self._encode = encode
+        cands = [
+            c
+            for c in at.find_rescore_candidates(
+                words, vocab, encode=self._encode, skip=locked
+            )
+            if c.cand and c.heard and c.f_end > c.f_start
+        ]
+        if cands:
+            toks = [r[0] for r in rows]
+            scores = self.rescore_spans(
+                [
+                    (c.f_start, c.f_end, toks[: c.t_start], c.heard, c.cand)
+                    for c in cands
+                ]
+            )
+            boost = at.boost_nats()
+            for c, sc in zip(cands, scores or ()):
+                ok = at.should_replace(sc[0], sc[1], len(c.cand), boost)
+                heard = " ".join(w.text for w in words[c.w_start : c.w_end])
+                self.last_rescore.append((heard, c.text, sc[0], sc[1], ok))
+                if ok:
+                    reps.append((c.t_start, c.t_end, c.text))
+        return sorted(reps)
 
     def warmup(self):
         """One short window: the Metal pipelines and the weight pages ready before the first dictation."""
@@ -217,7 +362,7 @@ class MetalParakeet:
         return b
 
     def close(self):
-        if self.p.poll() is None:
+        if self.p is not None and self.p.poll() is None:
             try:
                 self.p.stdin.write(struct.pack("<I", 0))
                 self.p.stdin.flush()
@@ -225,6 +370,18 @@ class MetalParakeet:
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 self.p.kill()
                 self.p.wait()
+
+    def _stop_proc(self, stuck=False):
+        if self.p is None:
+            return
+        try:
+            if stuck:
+                self.p.kill()
+                self.p.wait()
+            else:
+                self.close()
+        except Exception as ex:  # noqa: BLE001  (already gone)
+            print(f"pa_client: stopping the helper: {ex!r}", file=sys.stderr)
 
     def _off(self, why, stuck=False):
         """Sticky fallback: the helper stays off for the rest of the session (logged once) and is stopped (killed
@@ -236,33 +393,48 @@ class MetalParakeet:
             f"pa_client: Metal ASR off for this session ({why}); transcribing on MLX",
             file=sys.stderr,
         )
-        try:
-            if stuck:
-                self.p.kill()
-                self.p.wait()
-            else:
-                self.close()
-        except Exception as ex:  # noqa: BLE001  (already gone)
-            print(f"pa_client: stopping the helper: {ex!r}", file=sys.stderr)
+        self._stop_proc(stuck=stuck)
 
-    def _read(self, n, first=False):
+    def _recover_or_off(self, why, stuck=False):
+        """Fall back to MLX for this window and either schedule a helper respawn or latch off once
+        consecutive failures exceed max_restarts."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures > self._max_restarts:
+            self._off(why, stuck=stuck)
+            return
+        self._stop_proc(stuck=stuck)
+        self.p = None
+        print(
+            f"pa_client: Metal ASR window fell back to MLX ({why}); will restart helper "
+            f"({self._consecutive_failures}/{self._max_restarts})",
+            file=sys.stderr,
+        )
+
+    def _timeout_for(self, frames):
+        """Scale timeout for long meeting spans (>20 s) so GPU contention does not falsely kill pa."""
+        if frames > 2000:
+            return max(self.timeout_s, 30.0)
+        return self.timeout_s
+
+    def _read(self, n, first=False, timeout_s=None):
         """n bytes of the helper's answer. first (an answer's first bytes; the pipe's buffer is empty then):
         raises TimeoutError when nothing arrives within timeout_s (a stuck GPU path)."""
-        if first and not select.select([self.p.stdout], [], [], self.timeout_s)[0]:
-            raise TimeoutError(f"no answer from pa in {self.timeout_s:g} s")
+        wait_s = self.timeout_s if timeout_s is None else timeout_s
+        if first and not select.select([self.p.stdout], [], [], wait_s)[0]:
+            raise TimeoutError(f"no answer from pa in {wait_s:g} s")
         b = self.p.stdout.read(n)
         if len(b) != n:
             raise EOFError("pa exited")
         return b
 
-    def tokens(self, mel: np.ndarray, samples: bool = False):
+    def tokens(self, mel: np.ndarray, samples: bool = False, timeout_s=None):
         """mel [n, 128] float32 (or samples [n] float32 with samples=True) -> [(token, duration index, frame,
         confidence)], or None when pa could not answer the window (over its capacity, or a failed decode)"""
         n = mel.shape[0]
         head = struct.pack("<I", (n | 0x80000000) if samples else n)
         self.p.stdin.write(head + np.ascontiguousarray(mel, dtype=np.float32).tobytes())
         self.p.stdin.flush()
-        (cnt,) = struct.unpack("<I", self._read(4, first=True))
+        (cnt,) = struct.unpack("<I", self._read(4, first=True, timeout_s=timeout_s))
         rows = []
         if cnt != 0xFFFFFFFF:
             raw = np.frombuffer(self._read(16 * cnt), dtype="<u4").reshape(cnt, 4)
@@ -283,22 +455,34 @@ class MetalParakeet:
         return None if cnt == 0xFFFFFFFF else rows
 
     def metal_rows(self, samples, frames, mel_rows=None):
-        """The helper's rows for one window, or None for the MLX path: over capacity, or the helper is off. A
-        failure (no rows for a window within capacity, an exception, no answer in timeout_s) turns it off for the
-        session. mel_rows: the log-mel [n, 128] when the helper takes mel instead of samples (gpu_mel False)."""
+        """The helper's rows for one window, or None for the MLX path: over capacity, or the helper is off.
+        Transient timeouts or helper exits respawn pa up to max_restarts consecutive times (re-sending any
+        active dictionary); repeated failures latch Metal ASR off for the session."""
         if frames > self.max_mel or self.dead:
             return None
         try:
+            if self.p is None:
+                self.p = self._spawn()
+                if self.terms and not self.rescore:
+                    saved_terms = list(self.terms)
+                    self.set_terms(saved_terms, entries=list(self.entries))
+                    if self.dead:
+                        return None
+            wait_s = self._timeout_for(frames)
             rows = (
-                self.tokens(samples, samples=True)
+                self.tokens(samples, samples=True, timeout_s=wait_s)
                 if self.gpu_mel
-                else self.tokens(mel_rows())
+                else self.tokens(mel_rows(), timeout_s=wait_s)
             )
         except Exception as ex:  # noqa: BLE001  (the helper exited, its pipe broke or it did not answer)
-            self._off(f"helper failed: {ex!r}", stuck=isinstance(ex, TimeoutError))
+            self._recover_or_off(
+                f"helper failed: {ex!r}", stuck=isinstance(ex, TimeoutError)
+            )
             return None
         if rows is None:  # a window within capacity that pa could not decode
-            self._off("pa could not decode a window")
+            self._recover_or_off("pa could not decode a window")
+            return None
+        self._consecutive_failures = 0
         return rows
 
     def transcribe_samples(self, samples):
@@ -353,12 +537,23 @@ class MetalParakeet:
                 start=s * tr,
                 duration=m.durations[d] * tr,
                 confidence=c,
-                text=tokenizer.decode([t], m.vocabulary),
+                text=(
+                    ""
+                    if 0 <= t < len(m.vocabulary) and m.vocabulary[t] == "<unk>"
+                    else tokenizer.decode([t], m.vocabulary)
+                ),
             )
             for t, d, s, c in rows
         ]
+        if self.rescore:
+            try:
+                reps = self.rescore_rows(rows, _encoder_frames(frames))
+            except Exception as ex:  # noqa: BLE001  (rescoring must never cost the window its transcript)
+                print(f"pa_client: rescoring skipped: {ex!r}", file=sys.stderr)
+                reps = []
+            hyp = _rewrite(hyp, reps, m.vocabulary)
         # committed terms take the dictionary spelling (tdt_decode detok)
-        if self.terms and self.rewrite != "none":
+        elif self.terms and self.rewrite != "none":
             keep = sorted(
                 (a, b, ci)
                 for a, b, ci, boosted in self.last_spans
@@ -381,3 +576,44 @@ class MetalParakeet:
                 prev = b
             hyp = out + hyp[prev:]
         return sentences_to_result(tokens_to_sentences(hyp, DecodingConfig().sentence))
+
+
+def _asr_terms():
+    try:  # the sidecar dir on sys.path, or imported as a package
+        import asr_terms
+    except ImportError:
+        from . import asr_terms
+    return asr_terms
+
+
+def _encoder_frames(mel_frames):
+    """The encoder frames of a window of mel_frames (three stride-2 subsamplings, as pa's sub_len)."""
+    t = mel_frames
+    for _ in range(3):
+        t = (t - 1) // 2 + 1
+    return t
+
+
+def _rewrite(hyp, reps, vocabulary):
+    """AlignedTokens with each (row start, row end, text) span as one token carrying the text (after a space when
+    its first piece starts a word), spanning the span's time, at its lowest confidence."""
+    from parakeet_mlx.alignment import AlignedToken
+
+    out, prev = [], 0
+    for a, b, text in sorted(reps):
+        if a < prev or b <= a or b > len(hyp):
+            continue
+        out += hyp[prev:a]
+        first = hyp[a]
+        lead = " " if vocabulary[first.id].startswith("▁") else ""
+        out.append(
+            AlignedToken(
+                first.id,
+                start=first.start,
+                duration=hyp[b - 1].start + hyp[b - 1].duration - first.start,
+                confidence=min(h.confidence for h in hyp[a:b]),
+                text=lead + text,
+            )
+        )
+        prev = b
+    return out + hyp[prev:]

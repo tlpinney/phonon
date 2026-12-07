@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 project_dir=$(cd "$script_dir/.." && pwd)
-bar_dir="$project_dir/bar"
+bar_dir="$project_dir/macos"
 app_path="$bar_dir/dist/Phonon.app"
 
 # Panic locations carry source paths: map the builder's home, Cargo registry
@@ -13,8 +13,21 @@ app_path="$bar_dir/dist/Phonon.app"
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$project_dir=/phonon --cfg phonon_bundle"
 cargo build --release --package phonon-cli --bin phonon --manifest-path "$project_dir/Cargo.toml"
-swift build --disable-sandbox -c release --package-path "$bar_dir"
-bin_dir=$(swift build --disable-sandbox -c release --package-path "$bar_dir" --show-bin-path)
+# The same for PhononBar: the prefix maps cover #file literals and debug info (Swift and the ObjC target), and
+# ld -S leaves out the debug map (N_SO/N_OSO stabs naming every source directory and object file), which the
+# shipped app does not use. Function symbols stay, so crash reports still name functions.
+swift_flags=(-c release --package-path "$bar_dir"
+	-Xswiftc -file-prefix-map -Xswiftc "$project_dir=/phonon"
+	-Xswiftc -debug-prefix-map -Xswiftc "$project_dir=/phonon"
+	-Xcc "-ffile-prefix-map=$project_dir=/phonon"
+	-Xlinker -S)
+swift build --disable-sandbox "${swift_flags[@]}"
+bin_dir=$(swift build --disable-sandbox "${swift_flags[@]}" --show-bin-path)
+home_paths=$(LC_ALL=C grep -a -c -F "$HOME" "$bin_dir/PhononBar" || true)
+if [[ "$home_paths" != 0 ]]; then
+	printf 'PhononBar still holds %s path(s) under %s\n' "$home_paths" "$HOME" >&2
+	exit 1
+fi
 
 staging_dir=$(mktemp -d "${TMPDIR:-/tmp}/phonon-app.XXXXXX")
 trap 'rm -rf "$staging_dir"' EXIT
@@ -31,12 +44,18 @@ if [[ -z "$uv_bin" || ! -x "$uv_bin" ]]; then
 	exit 1
 fi
 cp -L "$uv_bin" "$staged_app/Contents/Helpers/uv"
-cp "$project_dir/sidecar/asr_server.py" "$staged_app/Contents/Resources/sidecar/asr_server.py"
-cp "$project_dir/sidecar/polish_server.py" "$staged_app/Contents/Resources/sidecar/polish_server.py"
+# Each sidecar runs with `uv run --frozen --script` from the hashed lock next to it; the bundled uv
+# must be able to read that lock.
+for sidecar in asr_server polish_server; do
+	"$uv_bin" export --offline --frozen --script "$project_dir/sidecar/$sidecar.py" >/dev/null
+	cp "$project_dir/sidecar/$sidecar.py" "$staged_app/Contents/Resources/sidecar/$sidecar.py"
+	cp "$project_dir/sidecar/$sidecar.py.lock" "$staged_app/Contents/Resources/sidecar/$sidecar.py.lock"
+done
 # modules the two sidecars import (streaming refine: SPEC "Streaming refine")
-for module in linereader fast_tdt stream_asr stream_vad stream_decode stream_draft stream_refiner prompt_lookup pa_client asr_terms; do
+for module in linereader fast_tdt stream_asr stream_vad stream_decode stream_draft stream_refiner prompt_lookup pa_client asr_terms asr_convert cache_gc model_pins refiner_prompt; do
 	cp "$project_dir/sidecar/$module.py" "$staged_app/Contents/Resources/sidecar/$module.py"
 done
+cp "$project_dir/sidecar/model_pins.json" "$staged_app/Contents/Resources/sidecar/model_pins.json"
 mkdir -p "$staged_app/Contents/Resources/sidecar/models"
 cp "$project_dir"/sidecar/models/*.py "$staged_app/Contents/Resources/sidecar/models/"
 cp "$project_dir/assets/startup.wav" "$staged_app/Contents/Resources/assets/startup.wav"

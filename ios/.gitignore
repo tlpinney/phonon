@@ -1,0 +1,7 @@
+# Build output, the llama.cpp xcframework (patched llama.cpp built by ./build_llama.sh; run.sh and
+# testlab.sh rebuild it when missing) and the Xcode project (generated from project.yml by xcodegen)
+/build/
+/build-*/
+/Frameworks/
+/PhononiOS.xcodeproj/
+*.log

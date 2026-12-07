@@ -193,7 +193,9 @@ fn worth_matching(words: &[String]) -> bool {
             && word.chars().all(|c| c.is_ascii_alphabetic())
             && !crate::data::is_ordinary_english(word);
     }
-    words.iter().any(|word| word.len() >= 5 && word.chars().all(|c| c.is_ascii_alphabetic()))
+    words
+        .iter()
+        .any(|word| word.len() >= 5 && word.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// Whether `words` occur consecutively in `said` (each the same or a near miss), followed by
@@ -206,15 +208,17 @@ fn said_in_order(
     by_words: bool,
     as_one: bool,
 ) -> bool {
-    let same = |spoken: &str, word: &str| {
-        spoken == word || crate::data::plausibly_same_word(spoken, word)
-    };
+    let same =
+        |spoken: &str, word: &str| spoken == word || crate::data::plausibly_same_word(spoken, word);
     let followed_ok = |end: usize| !extension || said.get(end).is_some_and(|w| *w == "dot");
     for start in 0..said.len() {
         // word by word
         if by_words
             && start + words.len() <= said.len()
-            && words.iter().zip(&said[start..]).all(|(word, spoken)| same(spoken, word))
+            && words
+                .iter()
+                .zip(&said[start..])
+                .all(|(word, spoken)| same(spoken, word))
             && followed_ok(start + words.len())
         {
             return true;
@@ -297,7 +301,10 @@ impl SessionDictionary {
         } else {
             "claude-code"
         };
-        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("session");
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("session");
         let name = format!("{tool}-{stem}.json");
         if self.unsaved {
             fs::create_dir_all(dir)?;
@@ -370,7 +377,9 @@ impl PendingSends {
             let expired = now
                 .duration_since(send.since)
                 .is_ok_and(|waited| waited > SEND_WAIT);
-            let length = fs::metadata(&send.session).map(|meta| meta.len()).unwrap_or(0);
+            let length = fs::metadata(&send.session)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             let unchanged = self
                 .read_at
                 .iter()
@@ -412,7 +421,10 @@ pub fn user_messages_since(path: &Path, offset: u64) -> (Vec<String>, u64) {
     if file.read_to_end(&mut bytes).is_err() {
         return (Vec::new(), offset);
     }
-    let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |end| end + 1);
+    let complete = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |end| end + 1);
     let text = String::from_utf8_lossy(&bytes[..complete]);
     let messages = text
         .lines()
@@ -552,7 +564,10 @@ fn reply_after(path: &Path, offset: u64, sent: &str) -> (Vec<String>, bool) {
     if file.read_to_end(&mut bytes).is_err() {
         return (Vec::new(), false);
     }
-    let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |end| end + 1);
+    let complete = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |end| end + 1);
     let text = String::from_utf8_lossy(&bytes[..complete]);
     let mut seen_sent = false;
     let mut blocks = Vec::new();
@@ -621,16 +636,22 @@ pub fn suggest_fixes(sent: &str, reply: &str) -> Vec<crate::data::SuggestedFix> 
     let sent_tokens: Vec<&str> = sent.split_whitespace().collect();
     let sent_words: Vec<String> = sent_tokens.iter().map(|t| bare(t).to_lowercase()).collect();
     let reply_tokens: Vec<&str> = reply.split_whitespace().collect();
-    let reply_words: Vec<String> = reply_tokens.iter().map(|t| bare(t).to_lowercase()).collect();
-    let in_reply: std::collections::HashSet<&str> = reply_words.iter().map(String::as_str).collect();
+    let reply_words: Vec<String> = reply_tokens
+        .iter()
+        .map(|t| bare(t).to_lowercase())
+        .collect();
+    let in_reply: std::collections::HashSet<&str> =
+        reply_words.iter().map(String::as_str).collect();
     let in_sent: std::collections::HashSet<&str> = sent_words.iter().map(String::as_str).collect();
     let mut fixes: Vec<crate::data::SuggestedFix> = Vec::new();
     let mut i = 0;
     while i < sent_words.len() {
-        let unknown = |k: usize| !sent_words[k].is_empty() && !in_reply.contains(sent_words[k].as_str());
+        let unknown =
+            |k: usize| !sent_words[k].is_empty() && !in_reply.contains(sent_words[k].as_str());
         if !unknown(i) {
             // casing: a lowercase word the reply capitalizes in the same place
-            if let Some(fix) = casing_fix(&sent_tokens, &sent_words, &reply_tokens, &reply_words, i) {
+            if let Some(fix) = casing_fix(&sent_tokens, &sent_words, &reply_tokens, &reply_words, i)
+            {
                 fixes.push(fix);
             }
             i += 1;
@@ -673,8 +694,16 @@ pub fn suggest_fixes(sent: &str, reply: &str) -> Vec<crate::data::SuggestedFix> 
                 end += 1;
             }
             fixes.push(crate::data::SuggestedFix {
-                heard: sent_tokens[i..j].iter().map(|t| bare(t)).collect::<Vec<_>>().join(" "),
-                meant: reply_tokens[k..end].iter().map(|t| bare(t)).collect::<Vec<_>>().join(" "),
+                heard: sent_tokens[i..j]
+                    .iter()
+                    .map(|t| bare(t))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                meant: reply_tokens[k..end]
+                    .iter()
+                    .map(|t| bare(t))
+                    .collect::<Vec<_>>()
+                    .join(" "),
             });
             i = j;
         } else {
@@ -701,7 +730,10 @@ pub fn apply_fixes(sent: &str, fixes: &[crate::data::SuggestedFix]) -> String {
             continue;
         };
         let end = start + heard.len();
-        let lead: String = tokens[start].chars().take_while(|c| !c.is_alphanumeric()).collect();
+        let lead: String = tokens[start]
+            .chars()
+            .take_while(|c| !c.is_alphanumeric())
+            .collect();
         let last = &tokens[end - 1];
         let trail: String = last
             .chars()
@@ -755,9 +787,12 @@ fn casing_fix(
 /// just before and just after, or the same two words on one side where the other side is
 /// the end of the message.
 fn anchored(sent: &[String], i: usize, j: usize, reply: &[String], k: usize, end: usize) -> bool {
-    let before = |n: usize| i >= n && k >= n && sent[i - n] == reply[k - n] && !sent[i - n].is_empty();
+    let before =
+        |n: usize| i >= n && k >= n && sent[i - n] == reply[k - n] && !sent[i - n].is_empty();
     let after = |n: usize| {
-        j + n <= sent.len() && end + n <= reply.len() && sent[j + n - 1] == reply[end + n - 1]
+        j + n <= sent.len()
+            && end + n <= reply.len()
+            && sent[j + n - 1] == reply[end + n - 1]
             && !sent[j + n - 1].is_empty()
     };
     let at_start = i == 0;
@@ -783,7 +818,10 @@ fn inflection(a: &str, b: &str) -> bool {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let stem = short.trim_end_matches('e');
     long.strip_prefix(stem).is_some_and(|rest| {
-        matches!(rest, "s" | "es" | "d" | "ed" | "ing" | "e" | "er" | "ers" | "ly")
+        matches!(
+            rest,
+            "s" | "es" | "d" | "ed" | "ing" | "e" | "er" | "ers" | "ly"
+        )
     })
 }
 
@@ -822,7 +860,10 @@ fn is_identifier(token: &str) -> bool {
     if !(3..=48).contains(&length) {
         return false;
     }
-    if !token.chars().all(|c| c.is_ascii_alphanumeric() || "_-.+".contains(c)) {
+    if !token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_-.+".contains(c))
+    {
         return false;
     }
     let letters = token.chars().filter(|c| c.is_ascii_alphabetic()).count();
@@ -981,11 +1022,27 @@ mod tests {
         let text = "Edit sidecar/prompt_lookup.py and DraftProposer, then run cargo test \
                     with CUDA 13 on the H100; see https://example.com/x and commit 0ac902a1.";
         let terms = candidate_terms(text);
-        for wanted in ["prompt_lookup.py", "prompt_lookup", "DraftProposer", "CUDA", "H100"] {
+        for wanted in [
+            "prompt_lookup.py",
+            "prompt_lookup",
+            "DraftProposer",
+            "CUDA",
+            "H100",
+        ] {
             assert!(terms.contains(&wanted.to_string()), "{wanted} in {terms:?}");
         }
-        for unwanted in ["Edit", "cargo", "test", "example.com", "0ac902a1", "sidecar"] {
-            assert!(!terms.contains(&unwanted.to_string()), "{unwanted} in {terms:?}");
+        for unwanted in [
+            "Edit",
+            "cargo",
+            "test",
+            "example.com",
+            "0ac902a1",
+            "sidecar",
+        ] {
+            assert!(
+                !terms.contains(&unwanted.to_string()),
+                "{unwanted} in {terms:?}"
+            );
         }
     }
 
@@ -998,16 +1055,25 @@ mod tests {
     #[test]
     fn spoken_identifiers_match_and_unrelated_ones_do_not() {
         let candidates = candidate_terms("prompt_lookup.py DraftProposer stream_refiner MLX");
-        let terms = matching_terms("open the prompt lookup file and the draft proposer", &candidates);
+        let terms = matching_terms(
+            "open the prompt lookup file and the draft proposer",
+            &candidates,
+        );
         assert_eq!(terms, vec!["DraftProposer", "prompt_lookup"]);
         assert!(matching_terms("let's get lunch", &candidates).is_empty());
         // ordinary phrases never match helper names; one-word English terms never match
         let helpers = candidate_terms("and_then as_ref then_some FAILED AGENTS promptId GitHub");
         assert!(matching_terms("and then I failed the agents prompt lookup", &helpers).is_empty());
-        assert_eq!(matching_terms("push it to github", &helpers), vec!["GitHub"]);
+        assert_eq!(
+            matching_terms("push it to github", &helpers),
+            vec!["GitHub"]
+        );
         // a near miss of a long word still matches
         let models = candidate_terms("gemma_loader");
-        assert_eq!(matching_terms("fix the gimma loader", &models), vec!["gemma_loader"]);
+        assert_eq!(
+            matching_terms("fix the gimma loader", &models),
+            vec!["gemma_loader"]
+        );
         // the extension said: the file name itself
         assert_eq!(
             matching_terms("open prompt lookup dot pie", &candidates),
@@ -1031,10 +1097,18 @@ mod tests {
         )
         .unwrap();
         let terms = candidate_terms(&session_text(&claude));
-        for wanted in ["build_envelope", "session_context.rs", "session_context", "parse_record"] {
+        for wanted in [
+            "build_envelope",
+            "session_context.rs",
+            "session_context",
+            "parse_record",
+        ] {
             assert!(terms.contains(&wanted.to_string()), "{wanted} in {terms:?}");
         }
-        assert!(!terms.contains(&"secret_plan".to_string()), "thinking is not read");
+        assert!(
+            !terms.contains(&"secret_plan".to_string()),
+            "thinking is not read"
+        );
 
         let codex = dir.join("codex.jsonl");
         fs::write(
@@ -1050,7 +1124,10 @@ mod tests {
         let terms = candidate_terms(&session_text(&codex));
         assert!(terms.contains(&"TokenCache".to_string()));
         assert!(terms.contains(&"load_weights".to_string()));
-        assert!(!terms.contains(&"system_prompt_term".to_string()), "developer text is not read");
+        assert!(
+            !terms.contains(&"system_prompt_term".to_string()),
+            "developer text is not read"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1071,7 +1148,11 @@ mod tests {
             "the newest of both tools"
         );
         let later = now + Duration::from_secs(3600);
-        assert_eq!(active_session(&home, later, MAX_SESSION_AGE), None, "stale: none");
+        assert_eq!(
+            active_session(&home, later, MAX_SESSION_AGE),
+            None,
+            "stale: none"
+        );
         fs::remove_dir_all(&home).unwrap();
     }
 
@@ -1082,15 +1163,26 @@ mod tests {
             "The diff looks good, so I committed it.",
         );
         assert_eq!(fixes.len(), 1, "{fixes:?}");
-        assert_eq!((fixes[0].heard.as_str(), fixes[0].meant.as_str()), ("Different", "diff"));
-        assert_eq!(apply_fixes("Different looks good commit.", &fixes), "Diff looks good commit.");
+        assert_eq!(
+            (fixes[0].heard.as_str(), fixes[0].meant.as_str()),
+            ("Different", "diff")
+        );
+        assert_eq!(
+            apply_fixes("Different looks good commit.", &fixes),
+            "Diff looks good commit."
+        );
 
         let sent = "Let's make the edit corrections work in clawed code and codex.";
         let reply = "Building it. Edit learning now works in Claude Code and Codex.";
         let fixes = suggest_fixes(sent, reply);
-        let pairs: Vec<(&str, &str)> =
-            fixes.iter().map(|f| (f.heard.as_str(), f.meant.as_str())).collect();
-        assert_eq!(pairs, vec![("clawed code", "Claude Code"), ("codex", "Codex")]);
+        let pairs: Vec<(&str, &str)> = fixes
+            .iter()
+            .map(|f| (f.heard.as_str(), f.meant.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("clawed code", "Claude Code"), ("codex", "Codex")]
+        );
         assert_eq!(
             apply_fixes(sent, &fixes),
             "Let's make the edit corrections work in Claude Code and Codex."
@@ -1099,8 +1191,14 @@ mod tests {
 
     #[test]
     fn a_reworded_reply_suggests_nothing() {
-        assert!(suggest_fixes("can you check the tests", "Sure, running cargo test now.").is_empty());
-        assert!(suggest_fixes("rename it to draft", "Renamed it to DraftProposer as asked.").is_empty());
+        assert!(
+            suggest_fixes("can you check the tests", "Sure, running cargo test now.").is_empty()
+        );
+        assert!(suggest_fixes(
+            "rename it to draft",
+            "Renamed it to DraftProposer as asked."
+        )
+        .is_empty());
         assert!(suggest_fixes("Okay, it came back up.", "Glad it is working again.").is_empty());
     }
 
@@ -1141,7 +1239,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("phonon-send-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let session = dir.join("s.jsonl");
-        fs::write(&session, "{\"type\":\"user\",\"message\":{\"content\":\"earlier\"}}\n").unwrap();
+        fs::write(
+            &session,
+            "{\"type\":\"user\",\"message\":{\"content\":\"earlier\"}}\n",
+        )
+        .unwrap();
         let offset = fs::metadata(&session).unwrap().len();
         let now = SystemTime::now();
         let mut sends = PendingSends::default();
@@ -1157,13 +1259,20 @@ mod tests {
         let mut file = fs::OpenOptions::new().append(true).open(&session).unwrap();
         use std::io::Write;
         // the agent's own lines, then the user's fixed message
-        writeln!(file, r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"working"}}]}}}}"#).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"working"}}]}}}}"#
+        )
+        .unwrap();
         writeln!(file, r#"{{"type":"user","message":{{"content":"make the edit corrections work in Claude Code and Codex"}}}}"#).unwrap();
         drop(file);
         let sent = sends.take_sent(now);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0.id, "p1");
-        assert_eq!(sent[0].1, "make the edit corrections work in Claude Code and Codex");
+        assert_eq!(
+            sent[0].1,
+            "make the edit corrections work in Claude Code and Codex"
+        );
         assert!(sends.is_empty(), "matched: no longer waiting");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1182,13 +1291,22 @@ mod tests {
             .iter()
             .filter_map(|line| user_message(&serde_json::from_str(line).unwrap()))
             .collect();
-        assert_eq!(messages, vec!["also fix the gemma loader", "rerun the token cache tests"]);
+        assert_eq!(
+            messages,
+            vec!["also fix the gemma loader", "rerun the token cache tests"]
+        );
     }
 
     #[test]
     fn a_different_next_message_drops_the_dictation() {
-        assert!(is_sent_version("rename the draft proposer", "rename the DraftProposer"));
-        assert!(!is_sent_version("rename the draft proposer", "never mind, let's eat"));
+        assert!(is_sent_version(
+            "rename the draft proposer",
+            "rename the DraftProposer"
+        ));
+        assert!(!is_sent_version(
+            "rename the draft proposer",
+            "never mind, let's eat"
+        ));
     }
 
     #[test]
@@ -1204,8 +1322,14 @@ mod tests {
         .unwrap();
         let mut dictionary = SessionDictionary::default();
         let now = SystemTime::now();
-        assert_eq!(dictionary.terms(&home, "check load weights", now), vec!["load_weights"]);
-        assert_eq!(dictionary.terms(&home, "and load weights again", now), vec!["load_weights"]);
+        assert_eq!(
+            dictionary.terms(&home, "check load weights", now),
+            vec!["load_weights"]
+        );
+        assert_eq!(
+            dictionary.terms(&home, "and load weights again", now),
+            vec!["load_weights"]
+        );
         assert_eq!(dictionary.reads, 1, "unchanged session: one read");
         fs::write(
             &session,
@@ -1213,16 +1337,24 @@ mod tests {
              {\"type\":\"user\",\"message\":{\"content\":\"now save_checkpoint\"}}",
         )
         .unwrap();
-        assert_eq!(dictionary.terms(&home, "call save checkpoint", now), vec!["save_checkpoint"]);
+        assert_eq!(
+            dictionary.terms(&home, "call save checkpoint", now),
+            vec!["save_checkpoint"]
+        );
         assert_eq!(dictionary.reads, 2, "changed session: read again");
         let out = home.join("saved");
-        assert_eq!(dictionary.save(&out).unwrap().as_deref(), Some("claude-code-s.json"));
+        assert_eq!(
+            dictionary.save(&out).unwrap().as_deref(),
+            Some("claude-code-s.json")
+        );
         let saved: SavedSessionDictionary =
             serde_json::from_slice(&fs::read(out.join("claude-code-s.json")).unwrap()).unwrap();
         assert_eq!(saved.tool, "claude-code");
         assert_eq!(saved.terms, vec!["save_checkpoint", "load_weights"]);
         let later = now + Duration::from_secs(3600);
-        assert!(dictionary.terms(&home, "call save checkpoint", later).is_empty());
+        assert!(dictionary
+            .terms(&home, "call save checkpoint", later)
+            .is_empty());
         fs::remove_dir_all(&home).unwrap();
     }
 }
